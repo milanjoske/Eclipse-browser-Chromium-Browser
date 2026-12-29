@@ -9,7 +9,7 @@ This browser is space themed and has alot of features such as :
 - exstention (Only file cant come from a webstore)
 - animated backgrounds 
 - supports inspect element
-- laggy ad blocker (béta very buggy makes webpages lag longer load times)
+- Powerfulll ad blocker
   WARNINGTHE ZIP EXE VERSION YOU NEED PYTHON ON YOUR PC
 Doesnt support : 
 Sidebars (exstention sidebar working on fix!)
