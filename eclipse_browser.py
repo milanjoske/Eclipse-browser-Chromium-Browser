@@ -15,7 +15,15 @@ _NOISE_PATTERNS = _re.compile(
 _os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
     _os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
     + " --disable-webgpu --enable-unsafe-swiftshader --log-level=3"
+    # Some Windows graphics drivers leave a page drawn at its old size after the window changes.
+    + (" --disable-direct-composition" if _os.name == "nt" else "")
 ).strip()
+
+# A windowed .exe has no console at all, so stderr/stdout are None there.
+if _sys.stdout is None:
+    _sys.stdout = open(_os.devnull, "w")
+if _sys.stderr is None:
+    _sys.stderr = open(_os.devnull, "w")
 
 _orig_stderr_write = _sys.stderr.write
 
@@ -51,23 +59,12 @@ import html
 import json
 import random
 import shutil
-import subprocess
-import faulthandler
 import sys
-import functools
-import threading
-import time
-import urllib.request
-
-try:
-    import adblock  # pip install adblock : the Rust filter engine made by Brave
-except ImportError:
-    adblock = None
 from pathlib import Path
 from urllib.parse import quote_plus, unquote
 
 from PyQt6 import sip
-from PyQt6.QtCore import (QEvent, QBuffer, QByteArray, QEasingCurve, QIODevice, QLockFile, QParallelAnimationGroup,
+from PyQt6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QLockFile, QParallelAnimationGroup,
                           QPropertyAnimation, QRect, QSize, QStandardPaths, Qt, QTimer, QUrl,
                           pyqtSignal)
 from PyQt6.QtGui import (QAction, QColor, QDesktopServices, QIcon, QImage,
@@ -80,7 +77,7 @@ from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog,
                              QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFileDialog,
                              QFormLayout, QGraphicsOpacityEffect, QHBoxLayout, QInputDialog, QLabel,
-                             QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
+                             QLineEdit, QMainWindow, QMenu, QPlainTextEdit, QProgressBar,
                              QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStackedWidget,
                              QTabBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget,
                              QWidgetAction)
@@ -90,10 +87,24 @@ SEARCH_ENGINES = {
     "Google": "https://www.google.com/search?q=",
     "Bing": "https://www.bing.com/search?q=",
     "Brave": "https://search.brave.com/search?q=",
-    "Ecosia": "https://www.ecosia.org/search?q=",
-    "Qwant": "https://www.qwant.com/?q=",
 }
-SETTINGS_FILE = Path.home() / ".mybrowser_settings_v2.json"
+DATA_DIR = Path.home() / "EclipseData"
+
+
+def data_path(new, old):
+    """Where a data file lives now. Moves it over from its old loose spot the first time."""
+    target, source = DATA_DIR / new, Path.home() / old
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if source.exists() and not target.exists():
+            source.rename(target)  # all or nothing: a failed move leaves the original as it was
+    except OSError:
+        if source.exists():
+            return source  # in use (old version still open?): keep using it, try again next start
+    return target
+
+
+SETTINGS_FILE = data_path("settings/settings.json", ".mybrowser_settings_v2.json")
 DEFAULTS = {
     "name": "Eclipse", "theme": "Dark", "accent": "#5b8fd6",
     "home": "start", "search": "DuckDuckGo",
@@ -104,7 +115,7 @@ DEFAULTS = {
     "bg_vignette": True, "bg_glow_intensity": 100,
     "links": "YouTube | youtube.com\nWikipedia | wikipedia.org\nGitHub | github.com",
     "adblock": True, "dark_sites": False, "restore": False, "bookmarks_bar": True,
-    "font_size": 13, "tab_min_width": 160, "tab_radius": 10,
+    "font_size": 13, "tab_min_width": 160, "tab_radius": 6,
     "tab_close_mode": "Always", "tab_compact": False, "tab_show_index": False,
     "tab_underline_style": "Accent", "auto_suspend_tabs": False,
     "tab_switch_anim": "Fade", "tab_bar_position": "Top",
@@ -116,7 +127,7 @@ DEFAULTS = {
     "show_status_bar": True, "compact_toolbar": False, "gemini_auto_capture": False,
     "space_star_density": 90, "space_shooting_stars": True, "space_orbit_rings": True,
     "space_corona_color": "#ffad5c", "tile_hover_style": "Lift + Glow",
-    "search_focus_pulse": True, "ui_version": 5, "setup_done": False,
+    "search_focus_pulse": True, "ui_version": 5,
     "side_visible": True, "side_position": "Left", "side_width": 56, "side_icon_size": 20,
     "side_show_logo": True, "side_show_new_tab": True, "side_show_ai": True,
     "side_show_bookmarks": True, "side_show_downloads": True,
@@ -160,10 +171,11 @@ SPACE_THEMES = {
     "Cyberpunk": ("#ff2a85", "#7928ca99", "#00d4ff88", "pulse"),
     "Catppuccin": ("#cba6f7", "#89b4fa88", "#f5c2e788", "orbit"),
 }
-SESSION_FILE = Path.home() / ".mybrowser_session.json"
+SESSION_FILE = data_path("session/open_tabs.json", ".mybrowser_session.json")
 
-BLADWIJZERS = Path.home() / ".mijnbrowser_bladwijzers.json"
-FOLDER_COLORS_FILE = Path.home() / ".eclipse_folder_colors.json"
+BLADWIJZERS = data_path("bookmarks/bookmarks.json", ".mijnbrowser_bladwijzers.json")
+FOLDER_COLORS_FILE = data_path("bookmarks/folder_colors.json", ".eclipse_folder_colors.json")
+NOTES_FILE = data_path("notes/notes.txt", ".eclipse_notes.txt")
 FOLDER_COLOR_PRESETS = [
     ("Accent", ""),
     ("Amber", "#ffad5c"),
@@ -262,8 +274,9 @@ def icon(name, color):
 
 def ui_art(color):
     """Qt stylesheets can't load data: URLs, so the few small glyphs are written to disk."""
-    folder = Path.home() / ".eclipse_ui"
-    folder.mkdir(exist_ok=True)
+    folder = DATA_DIR / "ui"
+    folder.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(Path.home() / ".eclipse_ui", ignore_errors=True)  # old spot, only holds icons
     shapes = {
         "close": (color, "M5 5l6 6M11 5l-6 6"),
         "down": (color, "M4 6l4 4 4-4"),
@@ -388,12 +401,17 @@ def wallpaper_data(path):
     image = QImage(str(p))
     if image.isNull():
         return ""
-    if image.width() > 1280:
-        image = image.scaledToWidth(1280, Qt.TransformationMode.FastTransformation)
-    buf = QBuffer()
-    buf.open(QIODevice.OpenModeFlag.WriteOnly)
-    image.save(buf, "JPG", 72)
-    url = "url(data:image/jpeg;base64," + base64.b64encode(bytes(buf.data())).decode() + ")"
+    # Sharpest version that still fits: setHtml() silently fails on pages over 2 MB.
+    for width, quality in ((3840, 92), (3840, 85), (2560, 90), (2560, 82), (1920, 85), (1920, 72), (1280, 72)):
+        scaled = image
+        if image.width() > width:
+            scaled = image.scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        scaled.save(buf, "JPG", quality)
+        url = "url(data:image/jpeg;base64," + base64.b64encode(bytes(buf.data())).decode() + ")"
+        if len(url) < 1_500_000:
+            break
     _WALLPAPER_CACHE[key] = url
     return url
 
@@ -441,16 +459,66 @@ const rgba = (hex, a) => `rgba(${parseInt(hex.slice(1, 3), 16)},${parseInt(hex.s
 const layer = (w, h) => { const c = document.createElement("canvas"); c.width = Math.max(1, w); c.height = Math.max(1, h); return [c, c.getContext("2d")]; };
 
 function disc(c, x, y, r, fill) { c.fillStyle = fill; c.beginPath(); c.arc(x, y, r, 0, TAU); c.fill(); }
+const glows = new Map();
 function glow(c, x, y, r0, r1, color, alpha) {
+  if (alpha <= 0 || r1 <= 0) return;
+  if (r1 < 90) {                            // the many small ones, mostly around stars
+    const inner = Math.round(r0 / r1 * 20) / 20, key = color + inner;
+    let sprite = glows.get(key);
+    if (!sprite) {
+      const [cv2, k] = layer(256, 256), gr = k.createRadialGradient(128, 128, inner * 128, 128, 128, 128);
+      gr.addColorStop(0, rgba(color, 1)); gr.addColorStop(.45, rgba(color, .32)); gr.addColorStop(1, rgba(color, 0));
+      disc(k, 128, 128, 128, gr); glows.set(key, sprite = cv2);
+    }
+    const before = c.globalAlpha;
+    c.globalAlpha = before * Math.min(1, alpha); c.drawImage(sprite, x - r1, y - r1, r1 * 2, r1 * 2); c.globalAlpha = before;
+    return;
+  }
   const gr = c.createRadialGradient(x, y, r0, x, y, r1);
   gr.addColorStop(0, rgba(color, alpha)); gr.addColorStop(.45, rgba(color, alpha * .32)); gr.addColorStop(1, rgba(color, 0));
   disc(c, x, y, r1, gr);
 }
 
+// Smooth fractal noise, for gas clouds, continents and weather.
+const hash = (x, y) => { let n = Math.imul(x, 374761393) + Math.imul(y, 668265263); n = Math.imul(n ^ (n >>> 13), 1274126177); return ((n ^ (n >>> 16)) >>> 0) / 4294967296; };
+function noise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), u = x - xi, v = y - yi, a = u * u * (3 - 2 * u), b = v * v * (3 - 2 * v);
+  const top = hash(xi, yi) + (hash(xi + 1, yi) - hash(xi, yi)) * a, low = hash(xi, yi + 1) + (hash(xi + 1, yi + 1) - hash(xi, yi + 1)) * a;
+  return top + (low - top) * b;
+}
+function fbm(x, y, n = 5) { let sum = 0, amp = .5; for (let i = 0; i < n; i++) { sum += amp * noise(x, y); x *= 2.03; y *= 2.03; amp *= .5; } return sum; }
+const clamp = v => v < 0 ? 0 : v > 1 ? 1 : v;
+// Fills a w by h image pixel by pixel; shade(x, y) returns [r, g, b, a].
+function texture(w, h, shade) {
+  const [c, k] = layer(Math.ceil(w), Math.ceil(h)), img = k.createImageData(c.width, c.height);
+  for (let y = 0, i = 0; y < c.height; y++) for (let x = 0; x < c.width; x++, i += 4) img.data.set(shade(x, y), i);
+  k.putImageData(img, 0, 0); return c;
+}
+
 // Nebula, milky way and faint stars are painted once per window size, then reused every frame.
 let backdrop = null, bright = [];
+function paintClouds() {
+  const [c, k] = layer((W + 80) * D, (H + 80) * D), w = W + 80, h = H + 80, q = Math.max(1, Math.max(w, h) / 1400), f = 2.6 / Math.max(w, h);
+  const spots = [[.85, .18, .5], [0, .72, .45], [.88, 1, .52], [.55, .55, .55]];
+  const cols = O.tints.map(hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)));
+  const art = texture(w / q, h / q, (px, py) => {
+    const x = px * q, y = py * q, X = x * f, Y = y * f;
+    const wx = fbm(X + 3, Y + 8, 4) * 2.4, wy = fbm(X + 9, Y + 2, 4) * 2.4;
+    const n = fbm(X + wx, Y + wy, 6), silk = Math.pow(1 - Math.abs(fbm(X * 1.4 + wy, Y * 2.2 + wx, 5) * 2 - 1), 6);
+    const col = [0, 0, 0]; let sum = 0;
+    spots.forEach(([sx, sy, r], i) => {
+      const dx = x / w - sx + (wx - 1.1) * .22, dy = y / h - sy + (wy - 1.1) * .22, a = Math.exp(-(dx * dx + dy * dy) / (r * r * .3));
+      sum += a; cols[i].forEach((v, j) => col[j] += v * a);
+    });
+    const light = .65 + n * .8 + silk * .45, grain = (hash(px, py) - .5) * 4;   // grain hides colour banding
+    return [...col.map(v => v / (sum || 1) * light + grain), 255 * clamp(sum * (.25 + n * 1.1 + silk * .35) - .12)];
+  });
+  k.imageSmoothingQuality = "high"; k.drawImage(art, 0, 0, c.width, c.height);
+  backdrop = c; bright = [];
+}
 function paintBackdrop() {
   seed = 11;
+  if (O.scene === "Clouds") return paintClouds();
   const M = 40, [c, k] = layer((W + M * 2) * D, (H + M * 2) * D);
   k.scale(D, D);
   const w = W + M * 2, h = H + M * 2;
@@ -463,6 +531,24 @@ function paintBackdrop() {
     for (let i = 0; i < 26; i++)
       glow(k, px * w + gauss() * w * .24, py * h + gauss() * h * .24, 0, (.06 + rnd() * .2) * w, col, .05 + rnd() * .05);
   });
+  // wispy gas clouds with dark dust lanes running through them
+  const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+  const ca = rgb(a), cb = rgb(b), q = Math.max(1, Math.max(w, h) / 1400), f = 3.2 / Math.max(w, h);
+  const gas = texture(w / q, h / q, (px, py) => {
+    const x = px * q, y = py * q, X = x * f, Y = y * f;
+    const wx = fbm(X + 7, Y + 3, 4) * 2.2, wy = fbm(X + 1, Y + 9, 4) * 2.2;
+    const n = clamp((fbm(X + wx, Y + wy, 6) - .42) * 3.2);
+    const u = x / w, band = Math.exp(-Math.pow((y / h - (.95 - u * .9)) / .24, 2));
+    const near = Math.max(band, Math.exp(-((u - .14) ** 2 + (y / h - .82) ** 2) * 9), Math.exp(-((u - .88) ** 2 + (y / h - .14) ** 2) * 9));
+    const mix = clamp((fbm(X * 1.7 + 20, Y * 1.7, 3) - .3) * 2.5), dust = 1 - clamp((fbm(X * 2.6 + wy, Y * 2.6 + wx, 5) - .5) * 5) * .8;
+    const col = ca.map((v, i) => Math.min(255, (v + (cb[i] - v) * mix) * (1 + n * 1.6)));
+    return [col[0], col[1], col[2], 255 * clamp(n * near * dust * .95)];
+  });
+  k.imageSmoothingQuality = "high"; k.drawImage(gas, 0, 0, w, h);
+  for (let i = 0; i < 6000; i++) {          // fine star dust, thickest along the band
+    const u = rnd();
+    k.globalAlpha = .1 + rnd() * .5; disc(k, u * w, h * (.95 - u * .9) + gauss() * h * .2, rnd() * .55 + .15, "#e6ecff");
+  }
   for (let i = 0; i < 1500; i++) {          // milky way band
     const u = rnd(), x = u * w, y = h * (.95 - u * .9) + gauss() * h * .13;
     k.globalAlpha = .12 + rnd() * .45; disc(k, x, y, rnd() * .9 + .2, rnd() < .2 ? "#ffdcb0" : "#c9d4ff");
@@ -478,7 +564,7 @@ function paintBackdrop() {
 }
 
 function sky(t) {
-  g.drawImage(backdrop, -40 + mx * 16, -40 + my * 10, W + 80, H + 80);
+  g.drawImage(backdrop, Math.round(-40 + mx * 16), Math.round(-40 + my * 10), W + 80, H + 80);
   for (const s of bright) {
     const x = ((s.x * W + t * 2.5 * s.d + mx * 40 * s.d) % W + W) % W, y = s.y * H + my * 26 * s.d;
     const tw = .65 + .35 * Math.sin(t * (1 + s.d * 2) + s.p);
@@ -527,16 +613,16 @@ function bands(x, y, r, t, list) {
 
 const BANDS = [[-.82, .14, "#a9764f"], [-.56, .2, "#e8c79a"], [-.28, .08, "#9a6343"], [-.12, .2, "#d9ab78"],
                [.16, .07, "#8f573c"], [.3, .2, "#e3bd8d"], [.62, .16, "#b07c54"]];
-let galaxy = null, galaxyR = 0, belt = null, land = null;
+let galaxy = null, galaxyR = 0, belt = null, land = null, skin = null;
 
 function paintGalaxy(R) {
   seed = 5;
   const [c, k] = layer(R * 2 * D, R * 2 * D);
   k.scale(D, D); k.globalCompositeOperation = "lighter";
-  for (let i = 0; i < 5200; i++) {
+  for (let i = 0; i < 16000; i++) {
     const t = Math.pow(rnd(), 1.25), a = (i % 4) * TAU / 4 + t * 5.4 + gauss() * (.55 - t * .25);
     const x = R + Math.cos(a) * t * R * .94 + gauss() * 8, y = R + Math.sin(a) * t * R * .94 + gauss() * 8;
-    k.globalAlpha = (.9 - t * .6) * (.3 + rnd() * .7);
+    k.globalAlpha = Math.min(1, (1.15 - t * .7) * (.4 + rnd() * .6));
     disc(k, x, y, rnd() * rnd() * 1.8 + .35, t < .18 ? "#ffe6bf" : ["#9fb6ff", "#cdd8ff", "#c39bf0", "#ff9fc0"][(rnd() * rnd() * 4) | 0]);
   }
   k.globalAlpha = 1;
@@ -549,6 +635,7 @@ function paintGalaxy(R) {
 
 const scenes = {
   "Starfield": () => {},
+  "Clouds": () => {},
   "Ringed planet": t => {
     const r = Math.min(W, H) * .25, x = W * .8 + mx * 18, y = H * .74 + my * 12 + Math.sin(t * .22) * 5;
     const ring = (from, to) => {
@@ -567,6 +654,11 @@ const scenes = {
     moon(false); ring(Math.PI, TAU);
     sphere(x, y, r, "#fff0d6", "#c99569", "#07060f", -.8, -.5, () => {
       bands(x, y, r, t, BANDS);
+      if (!skin) skin = texture(512, 512, (u, v) => {
+        const n = fbm(u / 90 + fbm(u / 40, v / 14, 4) * 2, v / 13, 6) - .5, c = n > 0 ? 255 : 40;
+        return [c, c * .85, c * .65, Math.min(150, Math.abs(n) * 430)];
+      });
+      g.drawImage(skin, x - r, y - r, r * 2, r * 2);
       disc(g, x + Math.cos(t * .05) * r * .5, y + r * .24, r * .09, "#a5553d");
       g.strokeStyle = "rgba(20,10,10,.45)"; g.lineWidth = r * .14;       // ring shadow on the planet
       g.beginPath(); g.ellipse(x, y + r * .3, r * 1.45, r * .36, -.3, Math.PI, TAU); g.stroke();
@@ -608,14 +700,24 @@ const scenes = {
     const cover = Math.max(0, 1 - Math.abs(shift) / (r * 1.2));
     g.save(); g.globalCompositeOperation = "lighter";
     glow(g, x, y, r * .8, r * 3.1, "#ff8a3d", .22 + cover * .25); glow(g, x, y, r * .9, r * 1.7, "#ffd9a0", .35 + cover * .4);
-    for (let i = 0; i < 70; i++) {          // corona streamers
-      const a = i / 70 * TAU + Math.sin(i * 3.1) * .05 + t * .012;
-      const len = r * (.5 + 1.3 * Math.pow(Math.abs(Math.sin(i * 12.9)), 3)) * (.85 + .15 * Math.sin(t * .8 + i));
-      const x2 = x + Math.cos(a) * (r + len), y2 = y + Math.sin(a) * (r + len);
-      const gr = g.createLinearGradient(x + Math.cos(a) * r, y + Math.sin(a) * r, x2, y2);
-      gr.addColorStop(0, rgba("#ffe7c2", cover * .5)); gr.addColorStop(1, "rgba(255,160,80,0)");
-      g.strokeStyle = gr; g.lineWidth = r * .05; g.beginPath(); g.moveTo(x + Math.cos(a) * r * .98, y + Math.sin(a) * r * .98); g.lineTo(x2, y2); g.stroke();
+    const R2 = Math.ceil(r * 2.9), key = "corona" + R2;
+    let corona = glows.get(key);
+    if (!corona) {                          // corona streamers, painted once
+      const [cv2, k] = layer(R2 * 2 * D, R2 * 2 * D);
+      k.scale(D, D);
+      k.globalCompositeOperation = "lighter";
+      for (let i = 0; i < 70; i++) {
+        const a = i / 70 * TAU + Math.sin(i * 3.1) * .05;
+        const len = r * (.5 + 1.3 * Math.pow(Math.abs(Math.sin(i * 12.9)), 3));
+        const x1 = R2 + Math.cos(a) * r * .98, y1 = R2 + Math.sin(a) * r * .98;
+        const x2 = R2 + Math.cos(a) * (r + len), y2 = R2 + Math.sin(a) * (r + len);
+        const gr = k.createLinearGradient(x1, y1, x2, y2);
+        gr.addColorStop(0, rgba("#ffe7c2", .5)); gr.addColorStop(1, "rgba(255,160,80,0)");
+        k.strokeStyle = gr; k.lineWidth = r * .05; k.beginPath(); k.moveTo(x1, y1); k.lineTo(x2, y2); k.stroke();
+      }
+      glows.set(key, corona = cv2);
     }
+    g.globalAlpha = cover; g.translate(Math.round(x), Math.round(y)); g.drawImage(corona, -R2, -R2, R2 * 2, R2 * 2); g.globalAlpha = 1;
     g.restore();
     disc(g, x, y, r, "#ffe9bd");
     disc(g, mxp, myp, r * .995, "#06070f");
@@ -629,7 +731,7 @@ const scenes = {
   "Galaxy": t => {
     const x = W * .5 + mx * 22, y = H * .66 + my * 14, R = Math.round(Math.min(W * .48, H * .8));
     if (!galaxy || galaxyR !== R) paintGalaxy(R);
-    g.save(); g.globalCompositeOperation = "lighter"; g.translate(x, y); g.rotate(-.22); g.scale(1, .46);
+    g.save(); g.imageSmoothingQuality = "high"; g.translate(x, y); g.rotate(-.22); g.scale(1, .46);
     glow(g, 0, 0, 0, R * .9, "#3b3f92", .28);
     g.rotate(t * .03); g.drawImage(galaxy, -R, -R, R * 2, R * 2); g.restore();
     glow(g, x, y, 0, R * .26, "#ffd59a", .75); glow(g, x, y, 0, R * .07, "#fffaf0", 1);
@@ -637,19 +739,30 @@ const scenes = {
   "Earth": t => {
     const R = Math.max(W, H) * .95, x = W * .5 + mx * 20, y = H * .76 + R + my * 10;
     glow(g, x, y, R * .985, R * 1.075, "#3f9dff", .75);
-    if (!land) land = Array.from({length: 70}, () => ({a: rnd() * TAU, d: .62 + rnd() * .37, s: .015 + rnd() * .055,
-      lights: Array.from({length: 14}, () => [gauss(), gauss()])}));
-    g.save(); g.beginPath(); g.arc(x, y, R, 0, TAU); g.clip();
-    const sea = g.createRadialGradient(x - R * .3, y - R * .95, 0, x, y, R);
-    sea.addColorStop(0, "#1d5c9e"); sea.addColorStop(.6, "#0b2b55"); sea.addColorStop(1, "#06142c");
-    g.fillStyle = sea; g.fillRect(0, 0, W, H);
-    for (const l of land) {
-      const a = l.a + t * .006, cx = x + Math.cos(a) * R * l.d, cy = y + Math.sin(a) * R * l.d, s = R * l.s;
-      if (cy - s > H || cx + s < 0 || cx - s > W) continue;
-      glow(g, cx, cy, 0, s, "#2f6a48", .75);
-      for (const [u, v] of l.lights) disc(g, cx + u * s * .5, cy + v * s * .3, 1, "rgba(255,205,120,.75)");
-      glow(g, cx + s * .8, cy - s * .3, 0, s * 1.1, "#dfeaff", .13);
+    const top = H * .74, tw = W + 80, th = H - top + 30;
+    if (!land) {
+      const f = 5 / W, q = 1 / Math.min(D, 1.5);
+      land = texture(tw / q, th / q, (px, py) => {
+        const u = px * q, v = py * q, X = u * f, Y = v * f * 2.2;          // squeezed: we see it at an angle
+        const e = fbm(X + fbm(X, Y, 4), Y + fbm(X + 5, Y + 5, 4), 7), grain = fbm(X * 9, Y * 9, 4);
+        let col;
+        if (e > .52) {
+          const dry = clamp((fbm(X * 2 + 40, Y * 2, 4) - .45) * 5), hi = clamp((e - .52) * 7);
+          col = [35 + dry * 100 + hi * 50, 85 + dry * 30 + hi * 20, 55 + hi * 25].map(c => c * (.6 + grain * .8));
+        } else {
+          const depth = clamp((.52 - e) * 7);
+          col = [22 - depth * 14, 92 - depth * 55, 150 - depth * 70];
+        }
+        const cloud = clamp((fbm(X * 1.6 + fbm(X * 3, Y * 3, 4) * 2.5 + 11, Y * 3.2, 6) - .47) * 3.4);
+        return [...col.map(c => c + (232 - c) * cloud), 255];
+      });
     }
+    g.save(); g.beginPath(); g.arc(x, y, R, 0, TAU); g.clip();
+    g.imageSmoothingQuality = "high";
+    g.drawImage(land, -40 + mx * 20 + Math.sin(t * .03) * 30, top + my * 10, tw, th);
+    const limb = g.createRadialGradient(x, y, R * .86, x, y, R);
+    limb.addColorStop(0, "rgba(3,8,24,.7)"); limb.addColorStop(.7, "rgba(10,40,90,0)"); limb.addColorStop(1, "rgba(120,190,255,.75)");
+    g.fillStyle = limb; g.fillRect(0, 0, W, H);
     glow(g, x, y, R * .8, R * 1.01, "#000000", 0);
     g.restore();
     g.strokeStyle = "rgba(160,215,255,.85)"; g.lineWidth = 1.5; g.beginPath(); g.arc(x, y, R, Math.PI, TAU); g.stroke();
@@ -669,9 +782,10 @@ function frame(ms) {
   last = ms; paint(ms / 1000);
 }
 function size() {
-  D = Math.min(window.devicePixelRatio || 1, 1.5);
+  D = Math.min(2.5, Math.max(1.5, devicePixelRatio || 1));   // draw at the screen's real pixels
+  glows.clear();
   W = Math.max(1, innerWidth); H = Math.max(1, innerHeight); cv.width = W * D; cv.height = H * D; g.setTransform(D, 0, 0, D, 0, 0);
-  paintBackdrop(); galaxy = null; land = null; paint(still ? 9 : performance.now() / 1000);
+  paintBackdrop(); galaxy = null; land = null; skin = null; paint(still ? 9 : performance.now() / 1000);
 }
 let resizing = 0;
 addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(size, 80); });
@@ -722,15 +836,6 @@ nav a {{ color:{muted}; text-decoration:none; }}
 nav a:hover {{ color:{text}; text-decoration:underline; }}
 [hidden], #time[hidden], #date[hidden] {{ display:none; }}
 #sky {{ position:fixed; inset:0; width:100%; height:100%; z-index:-1; }}
-main {{ max-width:620px; }}
-body {{ background-image:radial-gradient(ellipse at 50% -10%, {c["accent"]}33, transparent 60%);
-  background-repeat:no-repeat; min-height:100vh; box-sizing:border-box; }}
-input {{ height:52px; padding:0 22px; font-size:16px; border-radius:26px; box-shadow:0 8px 28px #0000002e; }}
-input:focus {{ box-shadow:0 0 0 3px {c["accent"]}40, 0 8px 28px #0000002e; }}
-nav {{ justify-content:center; gap:10px; margin-top:26px; }}
-nav a {{ padding:10px 18px; border-radius:14px; background:{field}; border:1px solid {line}; color:{text};
-  transition:transform .15s, border-color .15s; }}
-nav a:hover {{ text-decoration:none; transform:translateY(-3px); border-color:{c["accent"]}; }}
 </style>
 {space}
 <main>
@@ -778,6 +883,9 @@ def start_page(c):
     )
     greeting = html.escape(c["greeting"])
     eclipse = ""
+    if not picture and c["background"] not in SPACE_THEMES:
+        background = "none"
+        eclipse = sky_canvas({**c, "space_shooting_stars": False}, "Clouds", list(blobs))
     corona = html.escape(c.get("space_corona_color") or c.get("accent") or "#ffad5c")
     space_cfg = SPACE_THEMES.get(c["background"])
     if space_cfg is not None:
@@ -808,21 +916,21 @@ def start_page(c):
   from { opacity: 0; transform: translateY(14px) scale(0.985); }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
-@keyframes pulseGlow {
-  0%, 100% { box-shadow: 0 -1px 0 1px #ffe3b8, 0 -3px 22px 2px #ffad5ccc, 0 0 80px 14px #c4502a40; }
-  50% { box-shadow: 0 -1px 0 1px #fff1d6, 0 -5px 30px 4px #ffad5cff, 0 0 105px 20px #c4502a66; }
-}
+@keyframes pulseGlow { from { opacity: 0; } to { opacity: 1; } }
+#eclipse::after { content: ""; position: absolute; inset: 0; border-radius: 50%; will-change: opacity;
+  box-shadow: 0 -1px 0 1px #fff1d6, 0 -5px 30px 4px #ffad5cff, 0 0 105px 20px #c4502a66;
+  animation: pulseGlow 2.5s ease-in-out infinite alternate; }
+.orbit { will-change: transform; }
 #hello, #time, #date, form, nav { animation: riseIn .42s cubic-bezier(.22,1,.36,1) both; }
 #time { animation-delay: .05s; }
 #date { animation-delay: .1s; }
 form { animation-delay: .15s; }
 nav { animation-delay: .22s; }
-#eclipse { animation: pulseGlow 5s ease-in-out infinite; }
 nav a:active { transform: translateY(0) scale(0.96); }
 """
     return f"""<!doctype html><meta charset="utf-8"><title>New tab</title>
 <style>
-body {{ margin:0; min-height:100vh; overflow-x:hidden; padding-bottom:40px; display:flex; flex-direction:column;
+body {{ margin:0; height:100vh; overflow:hidden; display:flex; flex-direction:column;
   align-items:center; padding-top:18vh; box-sizing:border-box; color:{text};
   font-family:"Segoe UI",system-ui,sans-serif; background-color:{base};
   background-image:{background}; background-size:cover; background-position:center; }}
@@ -885,9 +993,6 @@ form:focus-within {{ border-color:{c["accent"]}; box-shadow:0 0 0 3px {c["accent
 input {{ flex:1; border:0; outline:0; background:transparent; color:{text}; font-size:16px; }}
 input::placeholder {{ color:{text}; opacity:.65; }}
 footer {{ position:fixed; right:16px; bottom:10px; font-size:12px; opacity:.6; }}
-form {{ width:min(640px,86vw); height:56px; border-radius:28px; backdrop-filter:blur(14px); }}
-nav a {{ width:104px; border-radius:18px; backdrop-filter:blur(10px); }}
-nav b {{ background:{c["accent"]}55; }}
 {anim_css}
 </style>
 {eclipse}
@@ -917,157 +1022,6 @@ setInterval(tick, 15000);
 def is_start(url):
     return url.scheme() in ("data", "about") or url.host() == START_HOST
 
-
-
-ARCADE_HTML = r"""<!doctype html><meta charset="utf-8"><title>Arcade</title><style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;background:#05060f __STARS__;color:#fff;font:14px "Segoe UI",system-ui,sans-serif;user-select:none}
-nav{text-align:center;padding:26px 16px 0}
-h1{margin:0 auto 18px;font-weight:200;font-size:30px;letter-spacing:10px}
-h1:before{content:'';display:block;width:64px;height:64px;margin:0 auto 14px;border-radius:50%;background:#05060f;box-shadow:0 -1px 0 1px #ffe3b8,0 -3px 22px 2px #ffad5ccc,0 0 80px 14px #c4502a40}
-#nav{display:flex;flex-wrap:wrap;justify-content:center;gap:12px}
-main{max-width:780px;margin:0 auto;padding:22px 16px 40px}
-section{display:none;text-align:center;background:#ffffff0d;border:1px solid #ffffff1a;border-radius:18px;padding:22px}
-section.on{display:block}h2{margin:0 0 12px;font-size:22px;font-weight:300}p{color:#aab0cc}
-button,select,input{font:600 13px "Segoe UI",system-ui,sans-serif;color:#fff;background:#ffffff14;border:1px solid #ffffff1a;border-radius:14px;padding:10px 16px;margin:3px}
-button,select{cursor:pointer}button:hover:not(:disabled),select:hover{border-color:#ffad5c;background:#ffffff26}button:disabled{opacity:.4;cursor:default}option{background:#141622}
-:focus-visible{outline:2px solid #ffad5c}
-nav button{width:96px}nav button.on{border-color:#ffad5c;color:#ffad5c}
-.go{border-color:#ffad5c;border-radius:30px;padding:11px 40px;font-size:15px;margin-top:8px}
-canvas{display:block;width:100%;margin:12px auto;background:#080a18;border:1px solid #ffffff1a;border-radius:14px}
-.big{font-size:44px;font-weight:200;margin:8px;color:#ffe3b8}
-#reels{display:flex;justify-content:center;gap:18px;margin:22px}
-.reel{width:128px;height:128px;line-height:126px;border-radius:50%;font-size:48px;font-weight:200;background:#05060f;box-shadow:0 -1px 0 1px #ffe3b8,0 -3px 20px 2px #ffad5caa,0 0 50px 8px #c4502a33}
-#bet{width:100px}#ups{display:grid;grid-template-columns:1fr 1fr;gap:6px}#ups button{white-space:pre-line;line-height:1.7;padding:14px}
-</style>
-<nav><h1>ECLIPSE</h1><div id=nav></div></nav><main>
-<section id=casino><h2>Orbit slots</h2><div class=big id=coins></div>
- <select id=cm><option value=5>Numbers 1-5</option><option value=7>Numbers 1-7</option><option value=4>Turbo 1-4</option><option value=c>Cards</option></select>
- <div id=reels></div>Bet <input id=bet type=number min=1 value=25> <br><button class=go id=spin>Spin</button><p id=msg>Play coins only.</p>
- <div id=cheat hidden><button id=c1>+1000</button><button id=c2>Rig next</button></div></section>
-<section id=aim><h2>Planet shooter</h2><div id=ai></div><canvas id=ac style="max-width:640px"></canvas><button class=go id=ago>Start 25s round</button></section>
-<section id=afk><h2>Space station</h2><div class=big id=pts></div><div id=rate></div><p><label><input type=checkbox id=bg> Keep earning in the background</label></p><div id=ups></div></section>
-<section id=snake><h2>Snake</h2>
- <select id=pl><option value=1>1 player</option><option value=2>2 players</option></select><select id=md><option>classic</option><option>portal</option><option>maze</option><option>pillars</option><option>turbo</option></select>
- <select id=sz><option>11</option><option selected>15</option><option>20</option><option>26</option></select><select id=ap><option>1</option><option selected>3</option><option>5</option><option>25</option></select>
- <select id=sk><option value="#5ca8ff">Blue</option><option value="#ffd45c">Gold</option><option value="#4ee6b8">Neon</option><option value="#ff6b5c">Lava</option><option value="#b08cff">Violet</option></select>
- <select id=sd><option value=1>Sound on</option><option value=0>Muted</option></select>
- <div id=si></div><canvas id=sc style="max-width:560px"></canvas><button class=go id=sgo>Start</button><p>P1: WASD (arrows too when solo). P2: arrows.</p></section>
-<section id=dino><h2>Moon run</h2><div id=di></div><canvas id=dc></canvas><p>Space / ↑ / click to jump, ↓ to duck.</p></section></main>
-<script>
-const $=id=>document.getElementById(id);
-function ctx(id,w,h){const c=$(id);c.width=w*3;c.height=h*3;const x=c.getContext('2d');x.scale(3,3);return x}
-function orb(c,x,y,r,col,round){c.fillStyle=col;c.beginPath();round==null?c.arc(x,y,r,0,7):c.roundRect(x-r,y-r,r*2,r*2,round);c.fill()}
-const R=n=>Math.random()*n|0,KEY='eclipse_arcade';
-let S={coins:500,streak:0,cheated:0,aim:0,pts:5,lv:[0,0,0,0],bg:1,snake:0,dino:0,opt:{}};
-try{Object.assign(S,JSON.parse(localStorage.getItem(KEY)||'{}'))}catch(e){}
-if(S.bg&&S.t)S.pts+=(1+1.5*S.lv[0]+6*S.lv[1])*(1+.25*S.lv[3])*Math.min(28800,Math.max(0,(Date.now()-S.t)/1000));
-const save=()=>{S.t=Date.now();try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}};
-let tab='casino';
-const names={casino:'Casino',aim:'Planets',afk:'Station',snake:'Snake',dino:'Moon run'};
-for(const k in names){const b=document.createElement('button');b.textContent=names[k];b.id='t_'+k;b.onclick=()=>show(k);$('nav').append(b)}
-function show(k){tab=k;for(const n in names){$(n).className=n==k?'on':'';$('t_'+n).className=n==k?'on':''}}
-document.addEventListener('click',e=>{if(e.target.tagName=='BUTTON')e.target.blur()});
-
-/* casino */
-const RK=['2','3','4','5','6','7','8','9','10','J','Q','K','A'];let rig=0,taps=0,busy=0;
-const draw1=m=>m=='c'?RK[R(13)]:1+R(+m);
-const reels=a=>$('reels').innerHTML=a.map(v=>'<span class=reel>'+v+'</span>').join('');
-const coinUI=()=>$('coins').textContent=S.coins+' coins · streak '+S.streak+(S.cheated?' · CHEATED':'');
-$('spin').onclick=()=>{const m=$('cm').value,b=Math.floor(+$('bet').value);
- if(busy)return;if(S.coins<=0){S.coins=500;S.streak=0;coinUI();save();return $('msg').textContent='Fresh start: 500 coins.'}
- if(!(b>0)||b>S.coins)return $('msg').textContent='Invalid bet.';
- busy=1;S.coins-=b;const top=m=='c'?'A':+m,f=rig?[top,top,top]:[draw1(m),draw1(m),draw1(m)];rig=0;
- const cnt=Math.max(...f.map(v=>f.filter(x=>x===v).length)),pair=f.find((v,i)=>f.indexOf(v)!=i);let x=0;
- if(m=='c'){if(cnt==3)x=top==f[0]?20:7;else if(cnt==2)x=pair=='K'||pair=='A'?3:2;else if(f.includes('K')||f.includes('A'))x=1.5}
- else{const t={5:[2,5,12],7:[2,8,25],4:[1.5,4,10]}[m];if(cnt==3)x=f[0]==top?t[2]:t[1];else if(cnt==2)x=t[0]}
- const win=Math.round(b*x);S.coins+=win;S.streak=win?S.streak+1:0;save();
- let n=0;const iv=setInterval(()=>{reels([draw1(m),draw1(m),draw1(m)]);if(++n>12){clearInterval(iv);reels(f);coinUI();busy=0;$('msg').textContent=win?'You win '+win+'!':'No win (-'+b+')'}},60)};
-$('cm').onchange=()=>{if($('cm').value=='4'&&++taps>2)$('cheat').hidden=false;reels(['?','?','?'])};
-$('c1').onclick=()=>{S.coins+=1000;S.cheated=1;coinUI();save()};
-$('c2').onclick=()=>{rig=1;S.cheated=1;coinUI();save()};
-
-/* aim */
-const A=ctx('ac',380,320);let tg=[],score=0,combo=0,left=0;
-const spawn=()=>{const g=Math.random()<.22;tg.push({x:30+R(320),y:30+R(260),r:g?14:22,l:1,g})};
-$('ago').onclick=()=>{score=combo=0;left=25;tg=[];spawn();spawn()};
-$('ac').onpointerdown=e=>{if(left<=0)return;const q=$('ac').getBoundingClientRect(),x=(e.clientX-q.left)*380/q.width,y=(e.clientY-q.top)*320/q.height,i=tg.findIndex(t=>Math.hypot(t.x-x,t.y-y)<=t.r);
- if(i<0){combo=0;return}const t=tg.splice(i,1)[0];combo++;score+=(t.g?25:10)*Math.min(5,1+(combo/4|0))};
-function aimStep(dt){if(left>0){left-=dt;tg.forEach(t=>t.l-=dt*(t.g?.7:.4));const n=tg.length;tg=tg.filter(t=>t.l>0);if(tg.length<n)combo=0;while(tg.length<3)spawn();if(left<=0){left=0;tg=[];S.aim=Math.max(S.aim,score);save()}}
- A.clearRect(0,0,380,320);for(const t of tg){const r=6+(t.r-6)*t.l,col=t.g?'#ffd45c':t.x%2?'#7b8cff':'#e0765a';orb(A,t.x,t.y,r,col);orb(A,t.x+r*.3,t.y-r*.3,r*.22,'#0003');orb(A,t.x-r*.3,t.y+r*.2,r*.3,'#0003');A.strokeStyle='#ffffff99';A.beginPath();A.ellipse(t.x,t.y,r*1.45,r*.4,-.4,0,Math.PI);A.stroke()}
- if(left<=0){A.fillStyle='#aab0cc';A.font='700 16px Verdana';A.textAlign='center';A.fillText('Press Start and click the planets',190,160)}
- $('ai').textContent='Score '+score+' · '+left.toFixed(1)+'s · Best '+S.aim}
-
-/* afk */
-const U=[['Probe','+1.5/s',10],['Solar array','+6/s',65],['Reactor core','+0.15x max idle bonus',120],['Warp drive','+0.25x income',220]];
-let idle=0,last=Date.now();
-const cost=i=>Math.ceil(U[i][2]*Math.pow(1.42,S.lv[i]));
-const bonus=()=>1+(1+.15*S.lv[2])*Math.min(1,Math.max(0,idle-3)/30);
-const aps=()=>(1+1.5*S.lv[0]+6*S.lv[1])*(1+.25*S.lv[3])*bonus();
-U.forEach((u,i)=>{const b=document.createElement('button');b.id='u'+i;b.onclick=()=>{const c=cost(i);if(S.pts<c)return;S.pts-=c;S.lv[i]++;idle=0;save()};$('ups').append(b)});
-$('bg').checked=!!S.bg;$('bg').onchange=()=>{S.bg=+$('bg').checked;save()};
-addEventListener('pointerdown',()=>idle=0);addEventListener('keydown',()=>idle=0);
-function afkStep(){const now=Date.now(),dt=(now-last)/1000;last=now;
- if(!S.bg&&(document.hidden||tab!='afk')){idle=0;return}
- idle+=dt;S.pts+=aps()*dt;$('pts').textContent=Math.floor(S.pts).toLocaleString()+' pts';
- $('rate').textContent='+'+aps().toFixed(1)+'/s · idle bonus x'+bonus().toFixed(2);
- U.forEach((u,i)=>{$('u'+i).textContent=u[0]+'  Lv.'+S.lv[i]+'\n'+u[1]+'\n'+cost(i).toLocaleString()+' pts';$('u'+i).disabled=S.pts<cost(i)})}
-setInterval(()=>{afkStep();save()},1000);
-
-/* snake */
-const C=ctx('sc',380,380);let sn=[],food=[],wall=[],N=15,run=0,acc=0,ac;
-for(const id of ['pl','md','sz','ap','sk','sd']){if(S.opt[id])$(id).value=S.opt[id];$(id).onchange=()=>{S.opt[id]=$(id).value;save();run=0;$(id).blur()}}
-const same=(a,p)=>a.some(q=>q[0]==p[0]&&q[1]==p[1]);
-const taken=p=>sn.some(s=>same(s.b,p))||same(food,p)||same(wall,p);
-function feed(){for(let n=0;food.length<+$('ap').value&&n<999;n++){const p=[R(N),R(N)];if(!taken(p))food.push(p)}}
-$('sgo').onclick=()=>{N=+$('sz').value;food=[];wall=[];const m=$('md').value,a=N*.3|0,z=N*.7|0;
- if(m=='maze')for(let x=2;x<N-2;x++)if(Math.abs(x-N/2)>1)wall.push([x,a-1],[x,z+1]);
- if(m=='pillars')wall=[[a,a],[a,z],[z,a],[z,z]];
- sn=[...Array(+$('pl').value)].map((_,i)=>{const y=(N/2|0)+(i?2:-1);return{b:[[3,y],[2,y],[1,y]],d:[1,0],n:[1,0],s:0,c:i?'#ff7ab8':$('sk').value}});feed();run=1;acc=0};
-function beep(){if($('sd').value=='0')return;ac=ac||new AudioContext();const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=660;g.gain.value=.08;o.connect(g);g.connect(ac.destination);o.start();o.stop(ac.currentTime+.08)}
-function snakeStep(){const m=$('md').value;
- const h=sn.map(s=>{s.d=s.n;let x=s.b[0][0]+s.d[0],y=s.b[0][1]+s.d[1];if(m=='portal'){x=(x+N)%N;y=(y+N)%N}return[x,y]});
- const dead=sn.map((s,i)=>{const p=h[i];return p[0]<0||p[1]<0||p[0]>=N||p[1]>=N||same(wall,p)||sn.some(o=>same(o.b.slice(0,-1),p))||h.some((q,j)=>j!=i&&q[0]==p[0]&&q[1]==p[1])});
- if(dead.some(v=>v)){run=0;S.snake=Math.max(S.snake,...sn.map(s=>s.s));save();return}
- sn.forEach((s,i)=>{s.b.unshift(h[i]);const f=food.findIndex(q=>q[0]==h[i][0]&&q[1]==h[i][1]);if(f<0)s.b.pop();else{food.splice(f,1);s.s+=m=='turbo'?2:1;beep()}});feed()}
-function snakeDraw(){if(!run&&!sn.length)N=+$('sz').value;const c=380/N;
- for(let i=0;i<N*N;i++){const x=i%N,y=i/N|0;C.fillStyle=(x+y)%2?'#0a0c1c':'#0d1022';C.fillRect(x*c,y*c,c+.5,c+.5)}
- const at=(p,r,col,round)=>orb(C,(p[0]+.5)*c,(p[1]+.5)*c,c*r,col,round);
- wall.forEach(p=>at(p,.47,'#6b6f8c',c*.3));food.forEach(p=>{at(p,.42,'#ffad5c44');at(p,.24,'#ffe3b8')});
- sn.forEach(s=>{for(let i=s.b.length-1;i>=0;i--)at(s.b[i],.46,s.c,c*.25);const h=s.b[0],d=s.d;for(const k of[-1,1]){const x=(h[0]+.5+d[0]*.15-d[1]*k*.2)*c,y=(h[1]+.5+d[1]*.15+d[0]*k*.2)*c;orb(C,x,y,c*.13,'#fff');orb(C,x+d[0],y+d[1],c*.07,'#000')}});
- $('si').textContent='Score '+sn.map(s=>s.s).join(' : ')+' · Best '+S.snake+(!run&&sn.length?' · Game over':'')}
-
-/* dino */
-const D=ctx('dc',380,170);let y=0,v=0,ob=[],pts=0,alive=0,duck=0,gap=0;
-function jump(){if(!alive){alive=1;ob=[];pts=0;y=v=0;gap=1}else if(!y)v=430}
-$('dc').onpointerdown=jump;
-function dinoStep(dt){if(alive){pts+=dt*12;const sp=230+Math.min(260,pts);v-=1300*dt;y=Math.max(0,y+v*dt);if(!y)v=0;
-  gap-=dt;if(gap<0){const bird=pts>150&&Math.random()<.3;ob.push({x:390,w:bird?28:16,h:bird?16:24+R(18),a:bird?24:0});gap=.9+Math.random()*.8}
-  ob.forEach(o=>o.x-=sp*dt);ob=ob.filter(o=>o.x>-40);const ph=duck&&!y?18:36;
-  if(ob.some(o=>o.x<58&&o.x+o.w>34&&y<o.a+o.h&&y+ph>o.a)){alive=0;S.dino=Math.max(S.dino,pts|0);save()}}
- const R2=(x,y,w,h,col)=>{D.fillStyle=col;D.beginPath();D.roundRect(x,y,w,h,3);D.fill()};
- D.fillStyle='#05060f';D.fillRect(0,0,380,170);for(let i=0;i<45;i++)R2((i*97+400-pts*(i%3+1)*.3%400)%400,i*53%132,1.2,1.2,'#ffffffaa');
- orb(D,315,38,18,'#ffad5c');orb(D,310,41,18,'#05060f');
- R2(0,140,380,30,'#8d91a8');for(let i=0;i<8;i++){const x=(i*59+440-pts*19%440)%440-30;D.fillStyle='#6b6f8c';D.beginPath();D.ellipse(x,150+i%3*6,9,3,0,0,7);D.fill()}
- const ph=duck&&!y?18:36,by=140-y-ph,w='#e8eaf6',step=alive&&!y&&(pts*2|0)%2;
- R2(28,by+ph*.35,9,ph*.45,'#9aa0bd');R2(36,by+ph*.4,17,ph*.4,w);orb(D,46,by+Math.min(10,ph*.35),Math.min(11,ph*.4),w);orb(D,49,by+Math.min(10,ph*.35),Math.min(6,ph*.22),'#ffad5c');R2(37,by+ph-8,6,step?5:8,w);R2(46,by+ph-8,6,step?8:5,w);
- ob.forEach(o=>{const t=140-o.a-o.h;if(o.a){orb(D,o.x+14,t+5,7,'#8affd6');D.fillStyle='#b08cff';D.beginPath();D.ellipse(o.x+14,t+10,15,5,0,0,7);D.fill()}else{D.fillStyle='#c2c5d8';D.beginPath();D.moveTo(o.x,140);D.lineTo(o.x+o.w*.2,t+7);D.lineTo(o.x+o.w*.6,t);D.lineTo(o.x+o.w,140);D.fill()}});$('di').textContent=(alive?'':'Press Space to start · ')+'Score '+(pts|0)+' · Best '+S.dino}
-
-/* input + loop */
-const DIR={w:[0,-1],s:[0,1],a:[-1,0],d:[1,0]},ARR={ArrowUp:'w',ArrowDown:'s',ArrowLeft:'a',ArrowRight:'d'};
-addEventListener('keydown',e=>{const k=e.key;if(k==' '||ARR[k])e.preventDefault();
- if(tab=='dino'){if(k==' '||k=='ArrowUp')jump();if(k=='ArrowDown')duck=1}
- if(tab=='snake'&&run){const i=ARR[k]&&sn[1]?1:0,n=DIR[ARR[k]||k.toLowerCase()];if(n&&(n[0]!=-sn[i].d[0]||n[1]!=-sn[i].d[1]))sn[i].n=n}});
-addEventListener('keyup',e=>{if(e.key=='ArrowDown')duck=0});
-let prev=performance.now();
-function loop(t){const dt=Math.min(.05,(t-prev)/1000);prev=t;
- if(tab=='aim')aimStep(dt);if(tab=='dino')dinoStep(dt);
- if(tab=='snake'){acc+=dt;const step=$('md').value=='turbo'?.075:.115;if(run&&acc>step){acc=0;snakeStep()}snakeDraw()}
- requestAnimationFrame(loop)}
-show('casino');coinUI();reels(['?','?','?']);afkStep();requestAnimationFrame(loop);
-</script>""".replace("__STARS__", star_field())
-
-
-ARCADE_URL = "https://arcade.eclipse.local/"
 
 
 class BookmarkDialog(QDialog):
@@ -1127,141 +1081,6 @@ sharethrough.com indexww.com adform.net teads.tv
 """.split())
 
 
-AD_LIST_URL = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
-AD_LIST_FILE = Path.home() / ".eclipse_adlist.txt"
-AD_PATHS = ("/pagead/", "/api/stats/ads", "/get_midroll_info", "/ptracking")
-
-
-FILTER_FILE = Path.home() / ".eclipse_filters_v2.dat"
-FILTER_LISTS = ("https://easylist.to/easylist/easylist.txt",
-                "https://easylist.to/easylist/easyprivacy.txt",
-                "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
-                "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt",
-                "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt",
-                "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt",
-                "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt")
-
-
-FILTER_BUILDER = '''
-import os, sys, urllib.request, adblock
-target, urls = sys.argv[1], sys.argv[2:]
-filters, done = adblock.FilterSet(), 0
-for url in urls:
-    try:
-        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Eclipse"})
-        with urllib.request.urlopen(request, timeout=30) as response:
-            filters.add_filter_list(response.read().decode("utf-8", "replace"))
-        done += 1
-    except OSError:
-        pass
-if done:
-    part = target + ".part"
-    adblock.Engine(filter_set=filters).serialize_to_file(part)
-    os.replace(part, target)
-    if done < len(urls):
-        os.utime(target, (0, 0))  # incomplete: try again at the next start
-'''
-
-
-def build_filters():
-    """Builds the filter file every 4 days, in its own process so the window never stalls."""
-    if adblock is None or getattr(sys, "frozen", False):
-        return
-    if FILTER_FILE.exists() and time.time() - FILTER_FILE.stat().st_mtime < 4 * 86400:
-        return
-    try:
-        subprocess.run([sys.executable, "-c", FILTER_BUILDER, str(FILTER_FILE), *FILTER_LISTS],
-                       capture_output=True, timeout=300,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
-        pass  # keep the filters we have
-
-
-def load_ad_list():
-    """Adds the public StevenBlack list (ads and trackers) to AD_HOSTS; downloads it again weekly."""
-    global AD_HOSTS
-
-    def add_cached():
-        global AD_HOSTS
-        try:
-            rows = (line.split() for line in AD_LIST_FILE.read_text("utf-8").splitlines())
-            AD_HOSTS = AD_HOSTS | {r[1] for r in rows if len(r) > 1 and r[0] == "0.0.0.0" and r[1] != "0.0.0.0"}
-            is_ad_host.cache_clear()
-        except (OSError, UnicodeError):
-            pass
-
-    add_cached()
-    try:
-        if AD_LIST_FILE.exists() and time.time() - AD_LIST_FILE.stat().st_mtime < 7 * 86400:
-            return
-        with urllib.request.urlopen(AD_LIST_URL, timeout=30) as response:
-            data = response.read()
-        if b"0.0.0.0 " in data:
-            AD_LIST_FILE.write_bytes(data)
-            add_cached()
-    except OSError:
-        pass  # offline: keep what we have
-
-
-AD_SCRIPT = r"""
-(() => {
-  const host = location.hostname;
-  const css = t => { const s = document.createElement('style'); s.textContent = t + '{display:none!important}';
-    (document.head || document.documentElement).appendChild(s); };
-  const start = () => css('ins.adsbygoogle,[id^="google_ads_"],[id^="div-gpt-ad"],iframe[src*="doubleclick.net"],.trc_rbox_container,.OUTBRAIN');
-  document.documentElement ? start() : addEventListener('DOMContentLoaded', start);
-  if (!/(^|\.)(youtube|youtube-nocookie)\.com$/.test(host)) return;
-
-  // 1. Remove the ad instructions from YouTube's data before the player reads it.
-  const prune = o => {
-    if (o && typeof o === 'object') {
-      delete o.adPlacements; delete o.playerAds; delete o.adSlots; delete o.adBreakHeartbeatParams;
-      if (o.playerResponse) prune(o.playerResponse);
-      if (Array.isArray(o.entries))
-        o.entries = o.entries.filter(e => !e?.command?.reelWatchEndpoint?.adClientParams?.isAd);
-    }
-    return o;
-  };
-  const parse = JSON.parse;
-  JSON.parse = function (...a) { return prune(parse.apply(this, a)); };
-  const json = Response.prototype.json;
-  Response.prototype.json = function () { return json.call(this).then(prune); };
-  let first;
-  Object.defineProperty(window, 'ytInitialPlayerResponse',
-    { configurable: true, get: () => first, set: v => { first = prune(v); } });
-
-  // 2. Hide banners and promoted videos.
-  addEventListener('DOMContentLoaded', () => css(['ytd-ad-slot-renderer', 'ytd-promoted-sparkles-web-renderer',
-    'ytd-display-ad-renderer', 'ytd-in-feed-ad-layout-renderer', 'ytd-banner-promo-renderer',
-    'ytd-rich-item-renderer:has(ytd-ad-slot-renderer)', '#masthead-ad', '#player-ads', 'ytd-search-pyv-renderer', 'ytd-promoted-video-renderer', '.ytp-ad-overlay-container',
-    'ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"]'].join(',')));
-
-  // 3. Backup: if an ad still plays, mute it, speed it up and press Skip.
-  // It only acts when the player really shows ad controls, so your own video is never skipped.
-  let saved = null;
-  const restore = () => {
-    if (!saved) return;
-    saved.video.muted = saved.muted; saved.video.playbackRate = saved.rate; saved = null;
-  };
-  setInterval(() => {
-    const player = document.querySelector('.html5-video-player.ad-showing');
-    const marker = player && player.querySelector(
-      '.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,.ytp-ad-preview-container,.ytp-ad-simple-ad-badge,.ytp-ad-badge,.ytp-skip-ad-button,.ytp-ad-skip-button-modern');
-    const video = marker && player.querySelector('video');
-    if (!video) return restore();
-    if (!saved || saved.video !== video) {
-      restore();
-      saved = { video, muted: video.muted, rate: video.playbackRate };
-    }
-    video.muted = true;
-    video.playbackRate = 16;
-    player.querySelector('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button')?.click();
-  }, 200);
-})();
-"""
-
-
-@functools.lru_cache(maxsize=4096)
 def is_ad_host(host):
     parts = host.lower().split(".")
     return any(".".join(parts[i:]) in AD_HOSTS for i in range(len(parts) - 1))
@@ -1273,104 +1092,14 @@ class AdBlocker(QWebEngineUrlRequestInterceptor):
     def __init__(self, browser, parent):
         super().__init__(parent)
         self.browser = browser
-        self.engine, self.loaded, self.blocked = None, 0, 0
-        self.types = {}
-        # Pages ask for the same files again and again: remember each answer.
-        self.decide = functools.lru_cache(maxsize=8192)(self._decide)
-        for name, kind in (("SubFrame", "sub_frame"), ("Stylesheet", "stylesheet"), ("Script", "script"),
-                           ("Image", "image"), ("FontResource", "font"), ("Media", "media"),
-                           ("Xhr", "xmlhttprequest"), ("Ping", "ping"), ("WebSocket", "websocket")):
-            value = getattr(QWebEngineUrlRequestInfo.ResourceType, "ResourceType" + name, None)
-            if value is not None:
-                self.types[value] = kind
-        self.workers = [threading.Thread(target=job, daemon=True) for job in (load_ad_list, build_filters)]
-        for worker in self.workers:
-            worker.start()
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.load_engine)
-        self.timer.start(2000)
-        self.load_engine()
-
-    def load_engine(self):
-        """Picks up the compiled filters; this takes a few milliseconds."""
-        done = not any(worker.is_alive() for worker in self.workers)
-        try:
-            stamp = FILTER_FILE.stat().st_mtime_ns
-            if adblock and stamp != self.loaded:
-                engine = adblock.Engine(adblock.FilterSet())
-                engine.deserialize_from_file(str(FILTER_FILE))
-                self.engine, self.loaded = engine, stamp
-                self.decide.cache_clear()
-        except Exception:  # missing or damaged file: the basic blocker still works
-            pass
-        if done:
-            self.decide.cache_clear()  # forget answers given before the lists were ready
-            self.timer.stop()
-
-    def status(self):
-        return f"Ads blocked: {self.blocked} ({'full' if self.engine else 'basic'} filters)"
-
-    def hide_ads(self, page):
-        """Hides the ad boxes that the filter lists name for this site."""
-        url = page.url().toString()
-        if not (self.engine and url.startswith("http") and self.browser.settings.get("adblock", True)):
-            return
-        selectors = self.engine.url_cosmetic_resources(url).hide_selectors
-        css = "".join(sel + "{display:none!important}" for sel in selectors)
-        page.page().runJavaScript(
-            "(()=>{const s=document.createElement('style');s.textContent=%s;"
-            "document.documentElement.append(s)})()" % json.dumps(css),
-            QWebEngineScript.ScriptWorldId.ApplicationWorld.value)
-
-    def sync_script(self, profile):
-        """Installs or removes the page script to match the ad block setting."""
-        # Pop-ups may only open from your own click while blocking is on.
-        profile.settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows,
-                                        not self.browser.settings.get("adblock", True))
-        scripts = profile.scripts()
-        embeds = ("// ==UserScript==\n"
-                  "// @match https://www.youtube.com/embed/*\n"
-                  "// @match https://www.youtube-nocookie.com/embed/*\n"
-                  "// ==/UserScript==\n")
-        # Only top pages and YouTube players: injecting into every frame hits sandboxed ad boxes.
-        for name, header, subframes in (("eclipse-adblock", "", False), ("eclipse-adblock-embeds", embeds, True)):
-            for old in scripts.find(name):
-                scripts.remove(old)
-            if self.browser.settings.get("adblock", True):
-                script = QWebEngineScript()
-                script.setSourceCode(header + AD_SCRIPT)
-                script.setName(name)
-                script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-                script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
-                script.setRunsOnSubFrames(subframes)
-                scripts.insert(script)
 
     def interceptRequest(self, info):
-        if self.browser.settings.get("do_not_track", True):
-            info.setHttpHeader(b"DNT", b"1")
         if not self.browser.settings.get("adblock", True):
             return
         if info.resourceType() == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeMainFrame:
             return  # a link you click yourself always opens
-        url = info.requestUrl()
-        if url.scheme() not in ("http", "https", "ws", "wss"):
-            return
-        host = url.host()
-        # The video stream itself: very frequent, and blocking it only breaks playback.
-        if host.endswith(".googlevideo.com"):
-            return
-        if self.decide(url.toString(), host, info.firstPartyUrl().toString(),
-                       self.types.get(info.resourceType(), "other")):
-            self.blocked += 1
+        if is_ad_host(info.requestUrl().host()):
             info.block(True)
-
-    def _decide(self, url, host, first_party, kind):
-        if is_ad_host(host):
-            return True
-        if self.engine:
-            return self.engine.check_network_urls(url, first_party, kind).matched
-        # Basic mode, until the full filters are ready.
-        return host.endswith("youtube.com") and any(path in url for path in AD_PATHS)
 
 
 class QuietPage(QWebEnginePage):
@@ -1472,180 +1201,6 @@ class Pagina(QWebEngineView):
         return self.browser.nieuw_tabblad(load=False)
 
 
-# ---- Friendly settings controls ----
-SIZE_MODES = {
-    "zoom": [("Small", 0.8), ("Normal", 1.0), ("Large", 1.25), ("Huge", 1.5)],
-    "font_size": [("Small", 12), ("Medium", 13), ("Large", 15), ("Huge", 17)],
-    "side_width": [("Small", 48), ("Medium", 56), ("Large", 72)],
-    "side_icon_size": [("Small", 16), ("Medium", 20), ("Large", 26)],
-    "tab_min_width": [("Small", 110), ("Medium", 160), ("Large", 220)],
-    "tab_radius": [("Square", 2), ("Rounded", 10), ("Pill", 16)],
-    "bg_blur": [("Off", 0), ("Soft", 8), ("Strong", 18)],
-    "bg_dim": [("Off", 0), ("Light", 25), ("Dark", 50)],
-    "bg_glow_intensity": [("Subtle", 60), ("Normal", 100), ("Bright", 160)],
-    "space_star_density": [("Few", 50), ("Normal", 90), ("Many", 220)],
-}
-# These options don't change anything in the browser yet, so Settings leaves them out.
-NOT_WIRED = {"Compact tabs", "Auto-suspend inactive tabs", "Compact toolbar", "Background tint",
-             "Background blur", "Background dim", "Eclipse glow intensity", "Background vignette",
-             "Hover lift & pop effects", "Button accent glow on hover", "Dock & sidebar slide animations",
-             "Quick-link hover style", "Search bar focus pulse", "Auto-copy screenshot on Gemini open"}
-ACCENTS = ("#5b8fd6", "#8b7cf6", "#ec6a9c", "#f0645a", "#ffad5c", "#34c48b", "#22b8cf")
-LOOKS = {
-    "Eclipse": {"theme": "Dark", "accent": "#ffad5c", "background": "Space"},
-    "Midnight": {"theme": "Dark", "accent": "#8b7cf6", "background": "Deep Void"},
-    "Neon": {"theme": "Dark", "accent": "#ec6a9c", "background": "Cyberpunk"},
-    "Daylight": {"theme": "Light", "accent": "#5b8fd6", "background": "Plain"},
-    "Focus": {"theme": "Dark", "accent": "#34c48b", "background": "Plain", "side_visible": False,
-              "bookmarks_bar": False, "ui_animations": False},
-    "Fast": {"background": "Plain", "ui_animations": False, "space_shooting_stars": False,
-             "space_orbit_rings": False, "media_eq_anim": False},
-}
-
-
-class ModeBar(QWidget):
-    """A row of named choices standing in for a number. A custom value stays until you pick one."""
-
-    def __init__(self, key, current):
-        super().__init__()
-        self._value = current
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(4)
-        modes = SIZE_MODES[key]
-        nearest = min(modes, key=lambda m: abs(m[1] - current))[1]
-        for label, value in modes:
-            button = QPushButton(label)
-            button.setObjectName("modeBtn")
-            button.setCheckable(True)
-            button.setAutoExclusive(True)
-            button.setChecked(value == nearest)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda _=False, v=value: setattr(self, "_value", v))
-            row.addWidget(button)
-
-    def value(self):
-        return self._value
-
-
-class Switch(QCheckBox):
-    """An on/off switch that behaves like a checkbox."""
-
-    def __init__(self, accent):
-        super().__init__()
-        self.accent = accent
-        self.setFixedSize(40, 22)
-
-    def hitButton(self, pos):
-        return self.rect().contains(pos)
-
-    def paintEvent(self, _event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(self.accent if self.isChecked() else "#77777f"))
-        p.drawRoundedRect(self.rect(), 11, 11)
-        p.setBrush(QColor("#ffffff"))
-        p.drawEllipse(21 if self.isChecked() else 3, 3, 16, 16)
-        p.end()
-
-
-class SetupDialog(QDialog):
-    """The first-start welcome: a few simple questions, one page at a time."""
-
-    def __init__(self, parent, current):
-        super().__init__(parent)
-        self.setWindowTitle("Welcome")
-        self.setMinimumSize(520, 380)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(32, 28, 32, 24)
-        layout.setSpacing(16)
-        self.pages = QStackedWidget()
-        layout.addWidget(self.pages, 1)
-
-        def combo(items, value):
-            box = QComboBox()
-            box.addItems(items)
-            box.setCurrentText(value)
-            return box
-
-        def switch(value):
-            box = Switch(current["accent"])
-            box.setChecked(bool(value))
-            return box
-
-        def page(title, text, rows):
-            host = QWidget()
-            form = QFormLayout(host)
-            form.setVerticalSpacing(14)
-            heading = QLabel(title)
-            heading.setObjectName("settingsPageTitle")
-            form.addRow(heading)
-            intro = QLabel(text)
-            intro.setWordWrap(True)
-            form.addRow(intro)
-            for label, widget in rows:
-                form.addRow(label, widget)
-            self.pages.addWidget(host)
-
-        self.name = QLineEdit(current["name"])
-        self.greeting = QLineEdit(current["greeting"])
-        self.greeting.setPlaceholderText("Welcome back!")
-        self.search = combo(list(SEARCH_ENGINES), current["search"])
-        self.look = combo(["Keep current", *[n for n in LOOKS if n != "Fast"]], "Keep current")
-        self.zoom = ModeBar("zoom", current["zoom"])
-        self.font = ModeBar("font_size", current["font_size"])
-        self.toolbar = combo(["Top", "Bottom"], current["toolbar"])
-        self.side = switch(current["side_visible"])
-        self.ads = switch(current["adblock"])
-        self.restore = switch(current["restore"])
-        page("Welcome", "Let's set up your browser. You can change all of this later in Settings.",
-             [("Browser name", self.name), ("Greeting", self.greeting)])
-        page("Search", "Which search engine should the address bar use?", [("Search engine", self.search)])
-        page("Look", "Pick a style and comfortable sizes.",
-             [("Style", self.look), ("Page size", self.zoom), ("Text size", self.font)])
-        page("Layout and privacy", "Last step.",
-             [("Toolbar", self.toolbar), ("Show sidebar", self.side),
-              ("Block ads and trackers", self.ads), ("Reopen tabs at start", self.restore)])
-
-        buttons = QHBoxLayout()
-        skip = QPushButton("Skip")
-        skip.clicked.connect(self.reject)
-        self.back = QPushButton("Back")
-        self.back.clicked.connect(lambda: self.go(-1))
-        self.next = QPushButton("Next")
-        self.next.setObjectName("settingsSaveBtn")
-        self.next.setDefault(True)
-        self.next.clicked.connect(lambda: self.go(1))
-        buttons.addWidget(skip)
-        buttons.addStretch()
-        buttons.addWidget(self.back)
-        buttons.addWidget(self.next)
-        layout.addLayout(buttons)
-        self.go(0)
-
-    def go(self, step):
-        index = self.pages.currentIndex() + step
-        if index >= self.pages.count():
-            self.accept()
-            return
-        self.pages.setCurrentIndex(index)
-        self.back.setEnabled(index > 0)
-        self.next.setText("Finish" if index == self.pages.count() - 1 else "Next")
-
-    def values(self):
-        chosen = {
-            "name": self.name.text().strip() or DEFAULTS["name"],
-            "greeting": self.greeting.text().strip(),
-            "search": self.search.currentText(),
-            "zoom": self.zoom.value(), "font_size": self.font.value(),
-            "toolbar": self.toolbar.currentText(), "side_visible": self.side.isChecked(),
-            "adblock": self.ads.isChecked(), "restore": self.restore.isChecked(),
-        }
-        chosen.update(LOOKS.get(self.look.currentText(), {}))
-        return chosen
-
-
 class SettingsTab(QWidget):
     """Sleek sidebar-driven, glassmorphic Settings dashboard with live search and hover cards."""
 
@@ -1686,10 +1241,10 @@ class SettingsTab(QWidget):
         self._nav_buttons = []
         self._pages = []
 
+        from PyQt6.QtWidgets import QStackedWidget
         self.stack = QStackedWidget()
 
         sections = [
-            "Quick setup",
             "General",
             "Appearance",
             "Sidebar",
@@ -1727,36 +1282,10 @@ class SettingsTab(QWidget):
         close_btn.clicked.connect(lambda: self.browser.close_settings_tab(self))
         nav_layout.addWidget(close_btn)
 
-        nav_scroll = QScrollArea()
-        nav_scroll.setWidget(nav)
-        nav_scroll.setWidgetResizable(True)
-        nav_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        nav_scroll.setFixedWidth(220)
-        root.addWidget(nav_scroll)
+        root.addWidget(nav)
         root.addWidget(self.stack, 1)
 
         # --- Build Pages ---
-        quick = self._make_page("Quick setup", "One-click looks and tools.")
-
-        def action(text, function):
-            button = QPushButton(text)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda _=False: function())
-            return button
-
-        for look, hint in (("Eclipse", "warm orange space"), ("Midnight", "deep violet"),
-                           ("Neon", "cyberpunk pink"), ("Daylight", "light and clean"),
-                           ("Focus", "no sidebar or bookmarks"), ("Fast", "fewer effects")):
-            self._add_card(quick, f"{look}: {hint}", action("Apply", functools.partial(self.apply_look, look)))
-        for label, text, function in (
-            ("Welcome setup", "Run again", lambda: self.browser.run_setup(self)),
-            ("Back up settings to a file", "Export", self.export_settings),
-            ("Restore settings from a file", "Import", self.import_settings),
-            ("Cookies, cache and visited links", "Clear", self.clear_data),
-        ):
-            self._add_card(quick, label, action(text, function))
-        quick.addStretch()
-
         gen_lay = self._make_page("General", "Core browser behavior, toolbar layout, and bookmarks.")
         self.name = QLineEdit(current["name"])
         self.home = QLineEdit(current["home"])
@@ -1766,8 +1295,10 @@ class SettingsTab(QWidget):
         self.toolbar = QComboBox()
         self.toolbar.addItems(["Top", "Bottom"])
         self.toolbar.setCurrentText(current["toolbar"])
-        self.zoom = ModeBar("zoom", current.get("zoom", DEFAULTS["zoom"]))
-        self.font_size = ModeBar("font_size", current.get("font_size", DEFAULTS["font_size"]))
+        self.zoom = QDoubleSpinBox(minimum=0.5, maximum=3.0, singleStep=0.1)
+        self.zoom.setValue(current["zoom"])
+        self.font_size = QSpinBox(minimum=10, maximum=20)
+        self.font_size.setValue(int(current.get("font_size", 13)))
         self.show_home = self._chk("show_home", current["show_home"])
         self.show_status_bar = self._chk("show_status_bar", current.get("show_status_bar", True))
         self.compact_toolbar = self._chk("compact_toolbar", current.get("compact_toolbar", False))
@@ -1783,7 +1314,7 @@ class SettingsTab(QWidget):
             ("Search engine", self.search),
             ("Toolbar position", self.toolbar),
             ("Page zoom", self.zoom),
-            ("Text size", self.font_size),
+            ("UI font size (px)", self.font_size),
             ("Show home button", self.show_home),
             ("Show status bar", self.show_status_bar),
             ("Compact toolbar", self.compact_toolbar),
@@ -1805,13 +1336,6 @@ class SettingsTab(QWidget):
         self.color_btn = QPushButton(self.accent)
         self.color_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.color_btn.clicked.connect(self.pick_color)
-        for swatch in ACCENTS:
-            dot = QPushButton()
-            dot.setFixedSize(24, 24)
-            dot.setCursor(Qt.CursorShape.PointingHandCursor)
-            dot.setStyleSheet(f"background: {swatch}; border: none; border-radius: 12px;")
-            dot.clicked.connect(lambda _=False, c=swatch: self.set_accent(c))
-            color_row.addWidget(dot)
         color_row.addWidget(self.color_btn)
         color_wrap = QWidget()
         color_wrap.setLayout(color_row)
@@ -1834,11 +1358,17 @@ class SettingsTab(QWidget):
         tint_wrap = QWidget()
         tint_wrap.setLayout(tint_row)
 
-        self.bg_blur = ModeBar("bg_blur", current.get("bg_blur", DEFAULTS["bg_blur"]))
+        self.bg_blur = QSlider(Qt.Orientation.Horizontal)
+        self.bg_blur.setRange(0, 28)
+        self.bg_blur.setValue(int(current.get("bg_blur", 0)))
 
-        self.bg_dim = ModeBar("bg_dim", current.get("bg_dim", DEFAULTS["bg_dim"]))
+        self.bg_dim = QSlider(Qt.Orientation.Horizontal)
+        self.bg_dim.setRange(0, 80)
+        self.bg_dim.setValue(int(current.get("bg_dim", 0)))
 
-        self.bg_glow_intensity = ModeBar("bg_glow_intensity", current.get("bg_glow_intensity", DEFAULTS["bg_glow_intensity"]))
+        self.bg_glow_intensity = QSlider(Qt.Orientation.Horizontal)
+        self.bg_glow_intensity.setRange(20, 200)
+        self.bg_glow_intensity.setValue(int(current.get("bg_glow_intensity", 100)))
 
         pic_row = QHBoxLayout()
         pic_btn = QPushButton("Choose picture...")
@@ -1889,8 +1419,10 @@ class SettingsTab(QWidget):
         self.side_position = QComboBox()
         self.side_position.addItems(["Left", "Right"])
         self.side_position.setCurrentText(current.get("side_position", "Left"))
-        self.side_width = ModeBar("side_width", current.get("side_width", DEFAULTS["side_width"]))
-        self.side_icon_size = ModeBar("side_icon_size", current.get("side_icon_size", DEFAULTS["side_icon_size"]))
+        self.side_width = QSpinBox(minimum=44, maximum=96)
+        self.side_width.setValue(int(current.get("side_width", 56)))
+        self.side_icon_size = QSpinBox(minimum=14, maximum=30)
+        self.side_icon_size.setValue(int(current.get("side_icon_size", 20)))
         self.side_style = QComboBox()
         self.side_style.addItems(["Solid", "Transparent", "Accent Border"])
         self.side_style.setCurrentText(current.get("side_style", "Solid"))
@@ -1908,8 +1440,8 @@ class SettingsTab(QWidget):
         for lbl, w in (
             ("Show sidebar", self.side_visible),
             ("Sidebar position", self.side_position),
-            ("Sidebar width", self.side_width),
-            ("Sidebar icon size", self.side_icon_size),
+            ("Sidebar width (px)", self.side_width),
+            ("Sidebar icon size (px)", self.side_icon_size),
             ("Sidebar style", self.side_style),
             ("Show logo badge", self.side_show_logo),
             ("Show New Tab button", self.side_show_new_tab),
@@ -1927,8 +1459,10 @@ class SettingsTab(QWidget):
         side_lay.addStretch()
 
         tab_lay = self._make_page("Tabs", "Tab sizing, corner radius, switch animations, and suspension.")
-        self.tab_min_width = ModeBar("tab_min_width", current.get("tab_min_width", DEFAULTS["tab_min_width"]))
-        self.tab_radius = ModeBar("tab_radius", current.get("tab_radius", DEFAULTS["tab_radius"]))
+        self.tab_min_width = QSpinBox(minimum=70, maximum=260)
+        self.tab_min_width.setValue(int(current.get("tab_min_width", 130)))
+        self.tab_radius = QSpinBox(minimum=0, maximum=18)
+        self.tab_radius.setValue(int(current.get("tab_radius", 8)))
         self.tab_close_mode = QComboBox()
         self.tab_close_mode.addItems(["Hover", "Always", "Never"])
         self.tab_close_mode.setCurrentText(current.get("tab_close_mode", "Hover"))
@@ -1943,8 +1477,8 @@ class SettingsTab(QWidget):
         self.auto_suspend_tabs = self._chk("auto_suspend_tabs", current.get("auto_suspend_tabs", False))
 
         for lbl, w in (
-            ("Tab width", self.tab_min_width),
-            ("Tab shape", self.tab_radius),
+            ("Tab min width (px)", self.tab_min_width),
+            ("Tab corner radius (px)", self.tab_radius),
             ("Tab close button", self.tab_close_mode),
             ("Active tab style", self.tab_underline_style),
             ("Tab switch animation", self.tab_switch_anim),
@@ -1979,7 +1513,9 @@ class SettingsTab(QWidget):
         anim_lay.addStretch()
 
         space_lay = self._make_page("Space backgrounds", "Starfield density, corona glow, shooting stars, and orbital rings.")
-        self.space_star_density = ModeBar("space_star_density", current.get("space_star_density", DEFAULTS["space_star_density"]))
+        self.space_star_density = QSlider(Qt.Orientation.Horizontal)
+        self.space_star_density.setRange(40, 420)
+        self.space_star_density.setValue(int(current.get("space_star_density", 180)))
         self.space_corona_btn = QPushButton(self.space_corona_color)
         self.space_corona_btn.clicked.connect(self.pick_corona)
         self.tile_hover_style = QComboBox()
@@ -1990,7 +1526,7 @@ class SettingsTab(QWidget):
         self.search_focus_pulse = self._chk("search_focus_pulse", current.get("search_focus_pulse", True))
 
         for lbl, w in (
-            ("Stars", self.space_star_density),
+            ("Starfield density", self.space_star_density),
             ("Eclipse corona color", self.space_corona_btn),
             ("Quick-link hover style", self.tile_hover_style),
             ("Shooting stars", self.space_shooting_stars),
@@ -2008,7 +1544,7 @@ class SettingsTab(QWidget):
         self.clear_on_exit = self._chk("clear_on_exit", current.get("clear_on_exit", False))
 
         for lbl, w in (
-            ("Block ads and trackers (including YouTube)", self.adblock),
+            ("Block common ads", self.adblock),
             ("Dark mode on websites", self.dark_sites),
             ("Send Do Not Track header", self.do_not_track),
             ("Reduce WebRTC local IP leaks", self.block_webrtc_ip),
@@ -2040,20 +1576,17 @@ class SettingsTab(QWidget):
         return layout
 
     def _add_card(self, layout, label_text, control):
-        if label_text in NOT_WIRED:
-            return
         card = QWidget()
         card.setObjectName("settingCard")
         card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         row = QHBoxLayout(card)
-        row.setContentsMargins(16, 11, 16, 11)
+        row.setContentsMargins(0, 9, 0, 9)
         row.setSpacing(16)
         lbl = QLabel(label_text)
         lbl.setObjectName("settingCardLabel")
         row.addWidget(lbl, 1)
         row.addWidget(control)
         layout.addWidget(card)
-        layout.addSpacing(6)
         self._row_widgets.append((label_text.lower(), card))
 
     def _switch_section(self, idx):
@@ -2069,7 +1602,7 @@ class SettingsTab(QWidget):
             card.setVisible(not q or q in label_text)
 
     def _chk(self, key, val):
-        box = Switch(self.accent)
+        box = QCheckBox()
         box.setChecked(bool(val))
         box.setCursor(Qt.CursorShape.PointingHandCursor)
         self.checks[key] = box
@@ -2090,53 +1623,6 @@ class SettingsTab(QWidget):
             self.accent = color.name()
             self.color_btn.setText(self.accent)
 
-    def set_accent(self, color):
-        self.accent = color
-        self.color_btn.setText(color)
-
-    def apply_look(self, name):
-        self.apply_now(LOOKS[name])
-
-    def apply_now(self, values):
-        browser = self.browser
-        browser.apply_settings_tab_values(values)
-        browser.close_settings_tab(self)
-        browser.open_settings()
-
-    def export_settings(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Back up settings", "eclipse-settings.json", "JSON (*.json)")
-        if path:
-            try:
-                Path(path).write_text(json.dumps(self.browser.settings, indent=2), encoding="utf-8")
-            except OSError as error:
-                QMessageBox.warning(self, "Back up settings", str(error))
-
-    def import_settings(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Restore settings", "", "JSON (*.json)")
-        if not path:
-            return
-        try:
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
-            # Only known settings of the right kind are taken over.
-            good = {k: v for k, v in data.items() if k in DEFAULTS and (
-                type(v) is type(DEFAULTS[k]) or (k == "zoom" and type(v) is int))}
-        except (OSError, ValueError, AttributeError):
-            QMessageBox.warning(self, "Restore settings", "That file isn't a settings backup.")
-            return
-        for key, allowed in (("search", SEARCH_ENGINES), ("background", [*BACKGROUNDS, "My picture"])):
-            if good.get(key) not in allowed:
-                good.pop(key, None)
-        self.apply_now(good)
-
-    def clear_data(self):
-        answer = QMessageBox.question(self, "Clear browsing data",
-                                      "Delete cookies, cache and visited links? You will be signed out of sites.")
-        if answer == QMessageBox.StandardButton.Yes:
-            profile = self.browser.profile
-            profile.clearHttpCache()
-            profile.cookieStore().deleteAllCookies()
-            profile.clearAllVisitedLinks()
-
     def pick_tint(self):
         color = QColorDialog.getColor(parent=self)
         if color.isValid():
@@ -2154,7 +1640,7 @@ class SettingsTab(QWidget):
         self.tint_btn.setText("None")
 
     def reset_defaults(self):
-        self.browser.apply_settings_tab_values({**DEFAULTS, "setup_done": True})
+        self.browser.apply_settings_tab_values(dict(DEFAULTS))
         self.browser.close_settings_tab(self)
         self.browser.open_settings()
 
@@ -2167,7 +1653,7 @@ class SettingsTab(QWidget):
             "accent": self.accent,
             "toolbar": self.toolbar.currentText(),
             "anim_speed": self.anim_speed.currentText(),
-            "zoom": self.zoom.value(),
+            "zoom": round(self.zoom.value(), 1),
             "font_size": self.font_size.value(),
             "side_position": self.side_position.currentText(),
             "side_width": self.side_width.value(),
@@ -2291,54 +1777,6 @@ class ExtensionSidebarDock(QDockWidget):
             self.browser.animate_slide_in(self, offset_x=24, offset_y=0, duration=220)
 
 
-def encode_image(image, kind):
-    buffer = QBuffer()
-    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-    image.save(buffer, kind)
-    return bytes(buffer.data())
-
-
-# Puts a saved picture on the clipboard using Windows' own tools, then checks that it arrived.
-CLIPBOARD_PS = (
-    "$ErrorActionPreference = 'Stop';"
-    "Add-Type -AssemblyName System.Windows.Forms, System.Drawing;"
-    "$picture = [System.Drawing.Image]::FromFile($env:ECLIPSE_SHOT);"
-    "[System.Windows.Forms.Clipboard]::SetImage($picture);"
-    "$picture.Dispose();"
-    "if (-not [System.Windows.Forms.Clipboard]::ContainsImage()) { throw 'The clipboard stayed empty' }"
-)
-
-
-def copy_file_to_windows_clipboard(path):
-    """Returns "" when it worked, otherwise what went wrong. Slow, so call it off the main thread."""
-    try:
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-STA", "-Command", CLIPBOARD_PS],
-            env={**_os.environ, "ECLIPSE_SHOT": str(path)}, capture_output=True, text=True,
-            errors="replace", timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError) as error:
-        return str(error)
-    if result.returncode == 0:
-        return ""
-    return (result.stderr.strip().splitlines() or [f"error {result.returncode}"])[0]
-
-
-# Hands a picture to the chat box as if it was pasted, without using the clipboard.
-ATTACH_JS = r"""
-(function (data) {
-  const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
-  const box = document.querySelector('#prompt-textarea, rich-textarea .ql-editor, div[contenteditable="true"], textarea');
-  if (!box) return false;
-  const transfer = new DataTransfer();
-  transfer.items.add(new File([bytes], 'screenshot.png', { type: 'image/png' }));
-  box.focus();
-  const event = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true });
-  box.dispatchEvent(event);
-  return event.defaultPrevented;
-})
-"""
-
-
 class GeminiSidebar(QWidget):
     PROVIDERS = {
         "Gemini": "https://gemini.google.com/app",
@@ -2395,27 +1833,10 @@ class GeminiSidebar(QWidget):
         top_row.addWidget(close_btn)
         h_layout.addLayout(top_row)
 
-        shot_btn = QPushButton("Browser screenshot")
-        shot_btn.setToolTip("Copy a picture of the page you have open")
-        shot_btn.clicked.connect(lambda _=False: self.copy_screenshot())
-        h_layout.addWidget(shot_btn)
-        self.shot_status = QLabel("")
-        self.shot_status.setWordWrap(True)
-        self.shot_status.hide()
-        self.shot_timer = QTimer(self, singleShot=True)
-        self.shot_timer.timeout.connect(self.shot_status.hide)
-        h_layout.addWidget(self.shot_status)
-
-        self.last_shot = None
-        self.attach_btn = QPushButton("Put screenshot in chat")
-        self.attach_btn.setToolTip("Adds your last screenshot to the AI chat box")
-        self.attach_btn.clicked.connect(lambda _=False: self.attach_screenshot())
-        self.attach_btn.hide()
-        h_layout.addWidget(self.attach_btn)
-
         action_row = QHBoxLayout()
         action_row.setSpacing(4)
         for label, icon_name, fn in (
+            ("Capture", "camera", self.copy_screenshot),
             ("Reload", "reload", self.reload_gemini),
         ):
             btn = QPushButton(label)
@@ -2610,63 +2031,12 @@ class GeminiSidebar(QWidget):
 
     def copy_screenshot(self):
         current = self.browser.huidige()
-        if not current:
-            return
-        picture = current.grab().toImage().convertToFormat(QImage.Format.Format_RGB888)
-        if picture.isNull():
-            self.report_shot("The screenshot came out empty. Try again.")
-            return
-        name = time.strftime("shot-%Y%m%d-%H%M%S.png")
-        folder = Path.home() / "Pictures" / "Eclipse screenshots"
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            folder = Path.home()
-        path = folder / name
-        if not picture.save(str(path), "PNG"):
-            self.report_shot("Couldn't save the screenshot, so it wasn't copied.")
-            return
-        self.last_shot = picture
-        self.attach_btn.show()
-        if sys.platform != "win32":
-            QApplication.clipboard().setImage(picture)
-            self.report_shot("Copied to the clipboard.")
-            return
-        self.report_shot("Copying…")
-        outcome = []
-        threading.Thread(target=lambda: outcome.append(copy_file_to_windows_clipboard(path)),
-                         daemon=True).start()
-
-        def check():
-            if not outcome:
-                QTimer.singleShot(100, check)
-            elif outcome[0]:
-                self.report_shot(f"Not copied: {outcome[0]} (saved as {path})")
-            else:
-                self.report_shot("Copied to the clipboard. Press Ctrl+V to paste.")
-
-        check()
-
-    def report_shot(self, text):
-        self.show_shot_status(text)
-        self.browser.statusBar().showMessage(text, 12000)  # also seen with the sidebar closed
-
-    def attach_screenshot(self):
-        if self.last_shot is None:
-            return
-        data = base64.b64encode(encode_image(self.last_shot, "PNG")).decode()
-
-        def report(accepted):
-            self.show_shot_status(
-                "Sent to the chat box. Check that the picture appeared." if accepted else
-                "The chat didn't take it. Use its upload button and pick the saved file.")
-
-        self.view.page().runJavaScript("%s(%s)" % (ATTACH_JS.strip(), json.dumps(data)), report)
-
-    def show_shot_status(self, text):
-        self.shot_status.setText(text)
-        self.shot_status.show()
-        self.shot_timer.start(12000)
+        if current:
+            QApplication.clipboard().setPixmap(current.grab())
+        self.view.setFocus()
+        self.browser.statusBar().showMessage(
+            "Screenshot copied — paste with Ctrl+V in the AI sidebar", 8000
+        )
 
     def save_screenshot(self):
         current = self.browser.huidige()
@@ -2980,10 +2350,7 @@ class TabBar(QTabBar):
             button = self.tabButton(i, QTabBar.ButtonPosition.RightSide) or self.tabButton(i, QTabBar.ButtonPosition.LeftSide)
             if button is not None:
                 wide = self.tabRect(i).width() >= 90
-                show = wide or i == self.currentIndex()
-                if self.close_mode == "Hover":
-                    show = i == self._hover
-                button.setVisible(self.close_mode != "Never" and show)
+                button.setVisible(self.close_mode != "Never" and (wide or i == self.currentIndex()))
 
     def tabLayoutChange(self):
         super().tabLayoutChange()
@@ -3009,7 +2376,6 @@ class TabBar(QTabBar):
         hover = self.tabAt(event.position().toPoint())
         if hover != self._hover:
             self._hover = hover
-            self.sync_close_buttons()
             self.update()
         super().mouseMoveEvent(event)
 
@@ -3022,7 +2388,6 @@ class TabBar(QTabBar):
 
     def leaveEvent(self, event):
         self._hover = -1
-        self.sync_close_buttons()
         self.update()
         super().leaveEvent(event)
 
@@ -3036,18 +2401,8 @@ class TabBar(QTabBar):
             selected, hovered = i == current, i == self._hover
             p.setPen(Qt.PenStyle.NoPen)
             if selected:
-                radius, style = c.get("radius", 10), c.get("style", "Accent")
-                pill = r.adjusted(2, 3, -2, -3)
                 p.setBrush(QColor(c["active"]))
-                p.drawRoundedRect(pill, radius, radius)
-                if style == "Glow":
-                    tint = QColor(c["accent"])
-                    tint.setAlpha(55)
-                    p.setBrush(tint)
-                    p.drawRoundedRect(pill, radius, radius)
-                elif style == "Accent":
-                    p.setBrush(QColor(c["accent"]))
-                    p.drawRoundedRect(pill.left() + 12, pill.bottom() - 1, max(0, pill.width() - 24), 2, 1, 1)
+                p.drawRoundedRect(r.adjusted(1, 0, -1, 8), 8, 8)
             elif hovered:
                 p.setBrush(QColor(c["hover"]))
                 p.drawRoundedRect(r.adjusted(2, 3, -2, -4), 6, 6)
@@ -3228,8 +2583,7 @@ class Browser(QMainWindow):
         self.settings = load_settings()
         self._last_style_key = None
         self._animations = []
-        area = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1200, area.width() - 40), min(800, area.height() - 60))
+        self.resize(1200, 800)
         self.bladwijzers = self.laad_bladwijzers()
         self.folder_colors = self.load_folder_colors()
         self.downloads = []
@@ -3237,8 +2591,6 @@ class Browser(QMainWindow):
         self.profile = self._make_profile()
         self.blocker = AdBlocker(self, self.profile)
         self.profile.setUrlRequestInterceptor(self.blocker)
-        # Look up the addresses of linked sites before they are clicked.
-        self.profile.settings().setAttribute(QWebEngineSettings.WebAttribute.DnsPrefetchEnabled, True)
         self.profile.downloadRequested.connect(self.download)
         self.closed_tabs = []
         self.icons = []
@@ -3482,11 +2834,6 @@ class Browser(QMainWindow):
         self.main_menu.addSeparator()
         self.main_menu.addAction("Settings  (Ctrl+,)", self.open_settings)
         self.sneltoets("Ctrl+,", self.open_settings)
-        self.main_menu.addAction("Games  (Ctrl+Shift+G)", self.open_games)
-        self.sneltoets("Ctrl+Shift+G", self.open_games)
-        ad_count = self.main_menu.addAction("Ads blocked: 0")
-        ad_count.setEnabled(False)
-        self.main_menu.aboutToShow.connect(lambda: ad_count.setText(self.blocker.status()))
         more = QToolButton(toolTip="Menu")
         self.set_icon(more, "menu")
         more.setMenu(self.main_menu)
@@ -3526,23 +2873,7 @@ class Browser(QMainWindow):
         self.dev_view = QWebEngineView()
         self.dev_dock = QDockWidget("Inspector", self)
         self.dev_dock.setWidget(self.dev_view)
-        self.dev_view.setMinimumSize(320, 160)
-        self.dev_ready, self.dev_pick = False, None
-        self.dev_view.loadFinished.connect(self.inspector_loaded)
-        self.tabs.currentChanged.connect(self.follow_inspector)
-        title = QWidget()
-        title.setObjectName("devTitle")
-        title.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        row = QHBoxLayout(title)
-        row.setContentsMargins(12, 4, 6, 4)
-        row.addWidget(QLabel("Inspector"))
-        row.addStretch()
-        for text, function in (("Move", self.move_inspector), ("Close", self.close_inspector)):
-            button = QPushButton(text)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda _=False, f=function: f())
-            row.addWidget(button)
-        self.dev_dock.setTitleBarWidget(title)
+        self.dev_view.setMinimumHeight(280)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.dev_dock)
         self.dev_dock.hide()
 
@@ -3566,8 +2897,8 @@ class Browser(QMainWindow):
 
     def _make_profile(self):
         """One permanent profile, so the cache and your logins survive a restart."""
-        base = Path.home() / ".eclipse_cache"
-        base.mkdir(exist_ok=True)
+        base = data_path("browser", ".eclipse_cache")  # cache, cookies and logins
+        base.mkdir(parents=True, exist_ok=True)
         self._lock = QLockFile(str(base / "profile.lock"))
         self._lock.setStaleLockTime(0)
         if not self._lock.tryLock(100):
@@ -3605,18 +2936,13 @@ class Browser(QMainWindow):
     def duplicate_tab(self, idx):
         w = self.tabs.widget(idx)
         if isinstance(w, Pagina):
-            url = self.real_url(w)
-            self.nieuw_tabblad(QUrl(url) if url else None)
+            self.nieuw_tabblad(w.url())
 
     def reload_tab_at(self, idx):
         w = self.tabs.widget(idx)
         if isinstance(w, Pagina):
-            if w.suspended:
-                self.wake_tab(w)
-            elif w.is_start_page or is_start(w.url()):
+            if w.is_start_page or is_start(w.url()):
                 self.go_home(w)
-            elif w.url().toString() == ARCADE_URL:
-                w.setHtml(ARCADE_HTML, QUrl(ARCADE_URL))
             else:
                 w.reload()
 
@@ -3631,8 +2957,6 @@ class Browser(QMainWindow):
             return
         if not w.suspended:
             w.suspended = True
-            w.sleeping_url = None if self.is_new_tab(w) else w.url()
-            w.is_start_page = False
             w.setHtml(
                 "<body style='background:#0b0c12;color:#b8bdd4;display:flex;align-items:center;"
                 "justify-content:center;height:100vh;font-family:sans-serif;'>"
@@ -3640,14 +2964,8 @@ class Browser(QMainWindow):
                 QUrl("about:blank"),
             )
         else:
-            self.wake_tab(w)
-
-    def wake_tab(self, w):
-        w.suspended = False
-        if w.sleeping_url is None:
+            w.suspended = False
             self.go_home(w)
-        else:
-            w.setUrl(w.sleeping_url)
 
     def close_other_tabs(self, keep_idx):
         for i in range(self.tabs.count() - 1, -1, -1):
@@ -3673,12 +2991,10 @@ class Browser(QMainWindow):
         factor = {"Snappy": 0.65, "Normal": 1.0, "Smooth": 1.55}.get(speed, 1.0)
         return max(60, int(base_ms * factor))
 
-    def holds_web_view(self, widget):
-        """Qt effects on a web view leave the page stuck in a 640x480 box, so never animate one."""
-        return isinstance(widget, QWebEngineView) or bool(widget.findChildren(QWebEngineView))
-
     def animate_fade(self, widget, start=0.0, end=1.0, duration=180):
-        if len(self._animations) >= 2 or self.holds_web_view(widget):
+        if isinstance(widget, QWebEngineView) or widget.findChild(QWebEngineView) is not None:
+            return  # animating a web view can freeze it at the wrong size
+        if len(self._animations) >= 2:
             return
         dur = self.anim_duration(duration)
         if dur <= 0:
@@ -3697,8 +3013,10 @@ class Browser(QMainWindow):
         anim.start()
 
     def animate_slide_in(self, widget, offset_x=0, offset_y=16, duration=220):
+        if isinstance(widget, QWebEngineView) or widget.findChild(QWebEngineView) is not None:
+            return  # animating a web view can freeze it at the wrong size
         dur = self.anim_duration(duration)
-        if dur <= 0 or isinstance(widget, QDockWidget) or self.holds_web_view(widget):
+        if dur <= 0:
             return
         effect = widget.graphicsEffect()
         if not isinstance(effect, QGraphicsOpacityEffect):
@@ -3869,37 +3187,18 @@ class Browser(QMainWindow):
         pagina = Pagina(self)
         index = self.tabs.addTab(pagina, "New tab")
         pagina.titleChanged.connect(lambda t, p=pagina: self.zet_titel(p, t))
-        pagina.urlChanged.connect(lambda url, p=pagina: self.left_new_tab(p, url))
         pagina.urlChanged.connect(lambda _, p=pagina: p is self.huidige() and self.werk_bij())
-        pagina.urlChanged.connect(lambda _, p=pagina: p is self.huidige() and self.follow_inspector())
         pagina.loadStarted.connect(lambda p=pagina: self._load_started(p))
         pagina.loadProgress.connect(lambda value, p=pagina: self._load_progress(p, value))
         pagina.loadFinished.connect(lambda _, p=pagina: self._load_progress(p, 100))
         pagina.iconChanged.connect(lambda _: self.tabs.tabBar().update())
         pagina.loadFinished.connect(lambda _, p=pagina: p.setZoomFactor(self.settings["zoom"]))
-        pagina.loadFinished.connect(lambda _, p=pagina: self.blocker.hide_ads(p))
-        if url and url.toString() == ARCADE_URL:
-            pagina.setHtml(ARCADE_HTML, url)
-        elif url:
+        if url:
             pagina.setUrl(url)
         elif load:
             self.go_home(pagina)
         self.tabs.setCurrentIndex(index)
         return pagina
-
-    def left_new_tab(self, page, url):
-        if url.scheme() in ("http", "https", "file"):
-            page.is_start_page = False
-            page.suspended = False
-
-    def real_url(self, page):
-        """The site a tab is on (also while suspended), or "" for a new tab."""
-        if page.suspended:
-            return page.sleeping_url.toString() if page.sleeping_url else ""
-        return "" if self.is_new_tab(page) else page.url().toString()
-
-    def is_new_tab(self, page):
-        return page.is_start_page or is_start(page.url())
 
     def sluit_tabblad(self, index):
         if index < 0:
@@ -3908,8 +3207,8 @@ class Browser(QMainWindow):
             self.close()
             return
         widget = self.tabs.widget(index)
-        if isinstance(widget, Pagina) and self.real_url(widget):
-            self.closed_tabs.append(self.real_url(widget))
+        if isinstance(widget, Pagina) and not widget.is_start_page and not is_start(widget.url()):
+            self.closed_tabs.append(widget.url().toString())
         self.tabs.removeTab(index)
         if isinstance(widget, Pagina):
             safe_dispose_view(widget)
@@ -4509,7 +3808,7 @@ class Browser(QMainWindow):
             self.history_menu.addAction("No closed tabs yet").setEnabled(False)
 
     def _notes_file(self):
-        return Path.home() / ".eclipse_notes.txt"
+        return NOTES_FILE
 
     def toggle_notes(self):
         if not hasattr(self, "notes_dock"):
@@ -4618,30 +3917,7 @@ class Browser(QMainWindow):
                     break
 
     def toggle_fullscreen(self):
-        if self.isFullScreen():
-            self.leave_fullscreen()
-        else:
-            self.was_maximized = self.isMaximized()
-            self.showFullScreen()
-
-    def leave_fullscreen(self):
-        self.showMaximized() if getattr(self, "was_maximized", False) else self.showNormal()
-
-    def changeEvent(self, event):
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange:
-            QTimer.singleShot(100, self.fit_to_screen)
-
-    def fit_to_screen(self):
-        """Pulls a windowed browser back inside the screen, above the taskbar."""
-        if self.isMaximized() or self.isFullScreen() or self.isMinimized() or not self.screen():
-            return
-        area, outer = self.screen().availableGeometry(), self.frameGeometry()
-        extra_w, extra_h = outer.width() - self.width(), outer.height() - self.height()
-        self.resize(min(self.width(), area.width() - extra_w), min(self.height(), area.height() - extra_h))
-        outer = self.frameGeometry()
-        self.move(max(area.left(), min(outer.left(), area.right() + 1 - outer.width())),
-                  max(area.top(), min(outer.top(), area.bottom() + 1 - outer.height())))
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
 
     def eventFilter(self, obj, event):
         if (
@@ -4688,16 +3964,13 @@ class Browser(QMainWindow):
             urls = []
             for i in range(self.tabs.count()):
                 w = self.tabs.widget(i)
-                if isinstance(w, Pagina) and self.real_url(w):
-                    urls.append(self.real_url(w))
+                if isinstance(w, Pagina) and not w.is_start_page and not is_start(w.url()):
+                    urls.append(w.url().toString())
             SESSION_FILE.write_text(json.dumps(urls), encoding="utf-8")
         super().closeEvent(event)
 
     def apply_settings(self):
         c = self.settings
-        self.blocker.sync_script(self.profile)
-        self.profile.settings().setAttribute(QWebEngineSettings.WebAttribute.WebRTCPublicInterfacesOnly,
-                                             bool(c.get("block_webrtc_ip", False)))
         force_dark = getattr(QWebEngineSettings.WebAttribute, "ForceDarkMode", None)
         if force_dark is not None:
             self.profile.settings().setAttribute(force_dark, c["dark_sites"])
@@ -4717,9 +3990,9 @@ class Browser(QMainWindow):
 
         dark = c["theme"] == "Dark"
         frame, panel, field, hover, line, text, muted = (
-            ("#111217", "#1b1d24", "#252832", "#2e313d", "#2f323d", "#eef0f5", "#989dab")
+            ("#18181a", "#28282b", "#1b1b1e", "#38383d", "#38383c", "#ececee", "#9b9ba2")
             if dark else
-            ("#e6e8ee", "#ffffff", "#f0f2f6", "#e5e8ef", "#dde0e8", "#1a1c22", "#646976")
+            ("#dcdce1", "#f8f8f9", "#ebebee", "#e4e4e8", "#d6d6db", "#1d1d1f", "#66666d")
         )
         accent = c["accent"]
         font_size = int(c.get("font_size", 13))
@@ -4731,15 +4004,14 @@ class Browser(QMainWindow):
         side_line = accent if side_style == "Accent Border" else line
         side_edge = "left" if c.get("side_position") == "Right" else "right"
         bar = self.tabs.tabBar()
-        bar.colors = {"strip": frame, "active": panel, "hover": "#1a1c23" if dark else "#eef0f4",
-                      "text": text, "muted": muted, "line": line, "accent": accent,
-                      "radius": tab_radius, "style": c.get("tab_underline_style", "Accent")}
+        bar.colors = {"strip": frame, "active": panel, "hover": "#222225" if dark else "#e8e8ec",
+                      "text": text, "muted": muted, "line": line, "accent": accent}
         bar.max_width = tab_min_width + 60
         bar.reflow()
         bar.update()
         self.adres.accent = accent
         self._update_nav()
-        style_key = (dark, accent, c.get("tab_underline_style"), font_size, tab_min_width, tab_radius, custom_css, side_style, side_edge)
+        style_key = (dark, accent, font_size, tab_min_width, tab_radius, custom_css, side_style, side_edge)
         if style_key != self._last_style_key:
             self._last_style_key = style_key
             art = ui_art(muted)
@@ -4758,13 +4030,13 @@ class Browser(QMainWindow):
                 QTabBar::close-button:hover {{ background: {line}; }}
 
                 QToolBar {{ background: {panel}; border: none; border-bottom: 1px solid {line};
-                    padding: 8px 10px; spacing: 6px; }}
+                    padding: 6px 8px; spacing: 4px; }}
                 QToolBar#bookmarks {{ padding: 0 8px 4px 8px; spacing: 2px; }}
                 QToolBar#side {{ background: {side_bg}; border: none;
                     border-{side_edge}: 1px solid {side_line}; padding: 8px 5px; spacing: 6px; }}
                 QToolBar#side QToolButton {{ min-width: 30px; padding: 0 7px; }}
 
-                QToolButton {{ background: transparent; border: none; border-radius: 9px; padding: 7px; }}
+                QToolButton {{ background: transparent; border: none; border-radius: 6px; padding: 6px; }}
                 QToolButton:hover {{ background: {hover}; }}
                 QToolButton:pressed, QToolButton:checked {{ background: {line}; }}
                 QToolButton::menu-indicator {{ image: none; }}
@@ -4773,29 +4045,29 @@ class Browser(QMainWindow):
                     border-left: 2px solid {accent}; }}
                 QWidget#sideSep {{ background: {line}; }}
 
-                QLineEdit {{ background: {field}; border: 1px solid {line}; border-radius: 9px;
-                    padding: 5px 10px; min-height: 22px; selection-background-color: {accent};
+                QLineEdit {{ background: {field}; border: 1px solid {line}; border-radius: 5px;
+                    padding: 4px 8px; min-height: 20px; selection-background-color: {accent};
                     selection-color: #ffffff; }}
                 QLineEdit:focus {{ border-color: {accent}; }}
-                QToolBar QLineEdit {{ border-radius: 16px; border-color: transparent;
-                    padding: 5px 14px; margin: 0 6px; }}
+                QToolBar QLineEdit {{ border-radius: 8px; border-color: transparent;
+                    padding: 5px 8px; margin: 0 6px; }}
                 QToolBar QLineEdit:hover {{ border-color: {line}; }}
                 QToolBar QLineEdit:focus {{ border-color: {accent}; }}
 
-                QPushButton {{ background: {panel}; border: 1px solid {line}; border-radius: 9px;
-                    padding: 7px 14px; }}
+                QPushButton {{ background: {panel}; border: 1px solid {line}; border-radius: 5px;
+                    padding: 5px 12px; }}
                 QPushButton:hover {{ background: {hover}; }}
                 QPushButton:pressed, QPushButton:checked {{ background: {line}; }}
 
                 QPushButton#aiClose {{ padding: 4px 0; }}
-                QMenu {{ background: {panel}; border: 1px solid {line}; border-radius: 10px; padding: 6px; }}
-                QMenu::item {{ padding: 8px 32px 8px 16px; border-radius: 7px; }}
+                QMenu {{ background: {panel}; border: 1px solid {line}; padding: 6px; }}
+                QMenu::item {{ padding: 6px 28px 6px 14px; border-radius: 5px; }}
                 QMenu::item:selected {{ background: {hover}; }}
                 QMenu::item:disabled {{ color: {muted}; }}
                 QMenu::separator {{ height: 1px; background: {line}; margin: 5px 6px; }}
 
                 QComboBox, QDoubleSpinBox, QSpinBox, QPlainTextEdit {{ background: {field};
-                    border: 1px solid {line}; border-radius: 9px; padding: 5px 10px; }}
+                    border: 1px solid {line}; border-radius: 5px; padding: 4px 8px; }}
                 QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus, QPlainTextEdit:focus {{
                     border-color: {accent}; }}
                 QComboBox::drop-down {{ border: none; width: 20px; }}
@@ -4825,8 +4097,6 @@ class Browser(QMainWindow):
 
                 QDockWidget::title {{ background: {panel}; border-bottom: 1px solid {line};
                     padding: 6px 10px; }}
-                QWidget#devTitle {{ background: {panel}; border-bottom: 1px solid {line}; }}
-                QWidget#devTitle QPushButton {{ padding: 3px 10px; }}
                 QStatusBar {{ background: {panel}; border-top: 1px solid {line}; color: {muted};
                     font-size: 12px; }}
                 QProgressBar {{ background: {line}; border: none; max-height: 3px; }}
@@ -4834,17 +4104,15 @@ class Browser(QMainWindow):
 
                 QWidget#settingsNav {{ background: {panel}; border-right: 1px solid {line}; }}
                 QLabel#settingsTitle {{ font-size: 16px; font-weight: 600; padding: 0 4px 6px; }}
-                QLabel#settingsPageTitle {{ font-size: 24px; font-weight: 700; }}
+                QLabel#settingsPageTitle {{ font-size: 18px; font-weight: 600; }}
                 QPushButton#settingsNavBtn, QPushButton#settingsGhostBtn {{ background: transparent;
-                    border: none; text-align: left; padding: 9px 12px; }}
+                    border: none; text-align: left; padding: 6px 10px; }}
                 QPushButton#settingsNavBtn:hover, QPushButton#settingsGhostBtn:hover {{
                     background: {hover}; }}
-                QPushButton#settingsNavBtn:checked {{ background: {hover}; color: {accent}; font-weight: 600; }}
+                QPushButton#settingsNavBtn:checked {{ background: {hover}; font-weight: 600; }}
                 QPushButton#settingsSaveBtn {{ background: {accent}; border-color: {accent};
                     color: #ffffff; }}
-                QWidget#settingCard {{ background: {field}; border-radius: 12px; }}
-                QPushButton#modeBtn {{ padding: 5px 12px; border-radius: 13px; }}
-                QPushButton#modeBtn:checked {{ background: {accent}; border-color: {accent}; color: #ffffff; }}
+                QWidget#settingCard {{ border-bottom: 1px solid {line}; }}
                 {custom_css}
             """)
 
@@ -4891,24 +4159,6 @@ class Browser(QMainWindow):
             w = self.tabs.widget(i)
             if isinstance(w, Pagina):
                 w.setZoomFactor(self.settings["zoom"])
-
-    def open_games(self):
-        for i in range(self.tabs.count()):
-            w = self.tabs.widget(i)
-            if isinstance(w, Pagina) and w.url().toString() == ARCADE_URL:
-                self.tabs.setCurrentIndex(i)
-                return
-        self.nieuw_tabblad(QUrl(ARCADE_URL))
-
-    def run_setup(self, settings_tab=None):
-        dialog = SetupDialog(self, self.settings)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            if settings_tab is not None:
-                self.close_settings_tab(settings_tab)
-            self.apply_settings_tab_values({**dialog.values(), "setup_done": True})
-        else:
-            self.settings["setup_done"] = True
-            self.save_settings()
 
     def open_settings(self):
         for i in range(self.tabs.count()):
@@ -4987,85 +4237,27 @@ class Browser(QMainWindow):
             page.page().triggerAction(QWebEnginePage.WebAction.SavePage)
 
     def inspect(self, page):
-        """Opens the inspector on the element that was right-clicked."""
-        self.show_inspector(page, pick=True)  # a QWebEnginePage
+        page.setDevToolsPage(self.dev_view.page())
+        self.dev_dock.show()
+        self.animate_slide_in(self.dev_dock, offset_x=0, offset_y=24, duration=220)
+        page.triggerAction(QWebEnginePage.WebAction.InspectElement)
 
     def toggle_inspector(self):
         if self.dev_dock.isVisible():
-            self.close_inspector()
+            self.dev_dock.hide()
         else:
             page = self.huidige_page()
             if page:
-                self.show_inspector(page.page())
-            else:
-                self.statusBar().showMessage("Open a web page to inspect it", 3000)
-
-    def refuse_new_tab(self):
-        self.close_inspector()
-        QTimer.singleShot(0, lambda: QMessageBox.information(
-            self, "Inspector", "You can't edit the new tab page. Open a website first."))
-
-    def show_inspector(self, page, pick=False):
-        current = self.huidige_page()
-        if current and current.page() == page and self.is_new_tab(current):
-            self.refuse_new_tab()
-            return
-        self.dev_dock.show()
-        self.attach_inspector(page)
-        if not pick:
-            return
-        select = lambda: page.triggerAction(QWebEnginePage.WebAction.InspectElement)
-        if self.dev_ready:
-            select()
-        else:
-            self.dev_pick = select  # runs once the inspector has loaded
-
-    def attach_inspector(self, page):
-        if page.devToolsPage() == self.dev_view.page():
-            return
-        self.dev_ready = False
-        self.dev_pick = None
-        page.setDevToolsPage(self.dev_view.page())
-
-    def inspector_loaded(self, ok):
-        self.dev_ready = ok
-        pick, self.dev_pick = getattr(self, "dev_pick", None), None
-        if ok and pick:
-            QTimer.singleShot(150, pick)
-
-    def follow_inspector(self, _index=0):
-        """Keeps the open inspector on the tab you are looking at."""
-        page = self.huidige_page()
-        if page and not self.dev_dock.isHidden():
-            if self.is_new_tab(page):
-                self.refuse_new_tab()
-            else:
-                self.attach_inspector(page.page())
-
-    def close_inspector(self):
-        self.dev_dock.hide()
-        self.dev_view.page().setInspectedPage(None)
-        self.dev_ready = False
-
-    def move_inspector(self):
-        bottom = self.dockWidgetArea(self.dev_dock) == Qt.DockWidgetArea.BottomDockWidgetArea
-        area = Qt.DockWidgetArea.RightDockWidgetArea if bottom else Qt.DockWidgetArea.BottomDockWidgetArea
-        self.addDockWidget(area, self.dev_dock)
-        if bottom:
-            self.resizeDocks([self.dev_dock], [self.width() * 2 // 5], Qt.Orientation.Horizontal)
-        else:
-            self.resizeDocks([self.dev_dock], [self.height() * 2 // 5], Qt.Orientation.Vertical)
+                page.setDevToolsPage(self.dev_view.page())
+            self.dev_dock.show()
+            self.animate_slide_in(self.dev_dock, offset_x=0, offset_y=24, duration=220)
 
     def reload_page(self):
         page = self.huidige_page()
         if not page:
             return
-        if page.suspended:
-            self.wake_tab(page)
-        elif page.is_start_page or is_start(page.url()):
+        if page.is_start_page or is_start(page.url()):
             self.go_home(page)
-        elif page.url().toString() == ARCADE_URL:
-            page.setHtml(ARCADE_HTML, QUrl(ARCADE_URL))
         else:
             page.reload()
 
@@ -5073,8 +4265,6 @@ class Browser(QMainWindow):
         request.accept()
         if request.toggleOn():
             self.was_fullscreen = self.isFullScreen()
-            if not self.was_fullscreen:
-                self.was_maximized = self.isMaximized()
             self.hidden_bars = [
                 w for w in self.findChildren(QToolBar)
                 + [self.dock, self.dev_dock, *self.extension_sidebars.values(), self.statusBar(), self.tabs.strip]
@@ -5087,7 +4277,7 @@ class Browser(QMainWindow):
             for widget in getattr(self, "hidden_bars", []):
                 widget.show()
             if not getattr(self, "was_fullscreen", False):
-                self.leave_fullscreen()
+                self.showNormal()
 
 
 if __name__ == "__main__":
@@ -5100,17 +4290,13 @@ if __name__ == "__main__":
         "--enable-features=BackForwardCache,ParallelDownloading",
         "--enable-parallel-downloading",
     ])
+    if os.name == "nt":  # makes Windows use the moon icon on the taskbar
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Eclipse.Browser")
     app = QApplication(sys.argv)
     venster = Browser()
     venster.show()
-    freeze_log = open(Path.home() / "eclipse_freeze.log", "a", encoding="utf-8")
-    heartbeat = QTimer()
-    heartbeat.timeout.connect(lambda: faulthandler.dump_traceback_later(5, file=freeze_log))
-    heartbeat.start(1000)
-    if not venster.settings.get("setup_done"):
-        QTimer.singleShot(300, venster.run_setup)
     code = app.exec()
-    faulthandler.cancel_dump_traceback_later()
     # Delete the pages before the profile, so cookies and cache are written out properly.
     profile = venster.profile
     sip.delete(venster)
